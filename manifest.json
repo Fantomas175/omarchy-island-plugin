@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "maestro.island",
+  "name": "Island",
+  "version": "1.0.0",
+  "author": "Ezz El Dine Ayman",
+  "description": "Dynamic Island style notch: clock that expands into media controls, status toggles, notifications and volume/brightness takeovers.",
+  "kinds": [
+    "service"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Main.qml"
+  },
+  "license": "MIT"
+}

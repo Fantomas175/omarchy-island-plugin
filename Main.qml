@@ -1,0 +1,1273 @@
+import QtQuick
+import QtQuick.Effects
+import QtQuick.Shapes
+import Quickshell
+import Quickshell.Io
+import Quickshell.Wayland
+import Quickshell.Hyprland
+import Quickshell.Services.Mpris
+import Quickshell.Services.Pipewire
+import qs.Commons
+import qs.Commons as Commons
+
+// A Dynamic Island for the top of the bar: a notch flush with the screen edge
+// that idles as a clock and takes over for notifications, volume, brightness,
+// workspace switches and caps lock. Hover for media, status, quick launch and
+// a system glance; scroll on it for volume.
+Item {
+  id: root
+  property var shell: null
+  property var manifest: null
+  property var settings: ({})
+
+  // The shell hands service plugins no settings, so read this plugin's entry from
+  // shell.json directly and follow edits to it.
+  readonly property string pluginId: manifest && manifest.id ? manifest.id : "maestro.island"
+  FileView {
+    id: configFile
+    path: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omarchy/shell.json"
+    watchChanges: true
+    onFileChanged: reload()
+    onLoaded: {
+      try {
+        var cfg = JSON.parse(text())
+        var list = cfg && Array.isArray(cfg.plugins) ? cfg.plugins : []
+        for (var i = 0; i < list.length; i++)
+          if (list[i] && list[i].id === root.pluginId) { root.settings = list[i]; return }
+        root.settings = ({})
+      } catch (e) { /* keep the last good settings while the file is mid-write */ }
+    }
+  }
+
+  // ---- Theme. The notch itself stays black; everything on it follows the theme.
+  // The notch is black whatever the theme, so theme text colours are lifted to a minimum
+  // lightness to stay readable on it (a muted grey or a light theme's dark text would vanish).
+  function lift(c, minL) { return Qt.hsla(c.hslHue, c.hslSaturation, Math.max(c.hslLightness, minL), 1) }
+  readonly property color fg: lift(Commons.Color.foreground, 0.88)
+  readonly property color dim: lift(Commons.Color.muted, 0.7)
+  readonly property color accent: lift(Commons.Color.accent, 0.62)
+  readonly property color urgent: Commons.Color.urgent
+  readonly property color orange: "#ff9f0a"
+  readonly property color green: "#30d158"
+  // Notch transparency, 0 (invisible) to 1 (solid). Adjust it with the slider on the second
+  // card, or set "opacity" in this plugin's settings. dragOpacity follows the slider while held.
+  property real dragOpacity: -1
+  readonly property real bodyOpacity: dragOpacity >= 0 ? dragOpacity
+    : (settings && settings.opacity !== undefined ? Math.max(0.3, Math.min(1, Number(settings.opacity))) : 0.7)
+  function saveOpacity(v) {
+    var entry = { id: pluginId }
+    for (var k in settings) if (k !== "id") entry[k] = settings[k]
+    entry.opacity = Math.round(v * 100) / 100
+    settings = entry
+    dragOpacity = -1
+    if (shell && typeof shell.updateEntryInline === "function") shell.updateEntryInline(entry.id, entry)
+  }
+  readonly property color bodyColor: Qt.rgba(0, 0, 0, bodyOpacity)
+  readonly property color chip: Qt.rgba(fg.r, fg.g, fg.b, 0.12)
+
+  // ---- Media
+  readonly property var player: pickPlayer()
+  readonly property bool hasMedia: player !== null && (player.trackTitle || player.trackArtist)
+  readonly property bool playing: player !== null && player.isPlaying
+
+  function pickPlayer() {
+    var list = Mpris.players ? Mpris.players.values : []
+    var fallback = null
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].isPlaying) return list[i]
+      if (!fallback) fallback = list[i]
+    }
+    return fallback
+  }
+
+  // Seek bar: MPRIS only reports position when asked.
+  property real pos: 0
+  property real len: 0
+  function fmt(sec) {
+    sec = Math.max(0, Math.floor(sec))
+    var m = Math.floor(sec / 60), s = sec % 60
+    return m + ":" + (s < 10 ? "0" : "") + s
+  }
+  function syncPosition() {
+    if (!player) { pos = 0; len = 0; return }
+    if (player.positionSupported) player.positionChanged()
+    pos = player.position || 0
+    len = player.length || 0
+  }
+  Timer {
+    interval: 1000
+    repeat: true
+    running: root.expanded && root.page === 0 && root.hasMedia
+    triggeredOnStart: true
+    onTriggered: root.syncPosition()
+  }
+
+  // ---- Takeover state. "" means idle; otherwise notif | volume | brightness | workspace | caps.
+  property string takeover: ""
+  property string tIcon: ""
+  property string tTitle: ""
+  property string tBody: ""
+  property real tValue: 0
+  property bool tHasAction: false
+  property string tActionLabel: ""
+  property bool keepToast: false
+  property bool hovered: false
+  property bool peek: false
+  property int page: 0               // hover card: 0 = now playing + status, 1 = launch + system
+  readonly property bool expanded: hovered || peek
+
+  function showTakeover(kind, icon, title, body, value, ms) {
+    takeover = kind; tIcon = icon; tTitle = title; tBody = body; tValue = value
+    if (kind !== "notif") { tHasAction = false; keepToast = false }
+    takeTimer.interval = ms
+    takeTimer.restart()
+  }
+  function endTakeover() {
+    takeover = ""
+    takeTimer.stop()
+    if (keepToast) { keepToast = false; toastKill.restart() }
+  }
+  Timer { id: takeTimer; onTriggered: root.endTakeover() }
+  Timer { id: peekTimer; interval: 3000; onTriggered: root.peek = false }
+  Timer { id: leaveTimer; interval: 250; onTriggered: root.hovered = false }
+
+  // Pop open for a moment when the track changes.
+  property string lastTrack: ""
+  readonly property string trackKey: hasMedia ? (player.trackTitle + "|" + player.trackArtist) : ""
+  onTrackKeyChanged: {
+    if (trackKey !== "" && trackKey !== lastTrack && playing) { peek = true; peekTimer.restart() }
+    lastTrack = trackKey
+    syncPosition()
+  }
+
+  // ---- Notifications: eavesdrop on the session bus. A notification with
+  //      actions keeps the shell's toast alive until the card closes, since
+  //      dismissing a toast also closes its actions.
+  property int nStage: 0               // 0 idle, 1 reading strings, 2 awaiting actions, 3 reading actions
+  property var nStrings: []
+  property var nActions: []
+  Process {
+    id: dbusMon
+    running: true
+    command: ["dbus-monitor", "--session", "interface='org.freedesktop.Notifications',member='Notify'"]
+    stdout: SplitParser {
+      onRead: function(line) {
+        if (line.indexOf("method call") === 0) {
+          if (line.indexOf("member=Notify") !== -1) { root.nStage = 1; root.nStrings = []; root.nActions = [] }
+          return
+        }
+        if (root.nStage === 0) return
+        var t = line.trim()
+        if (root.nStage === 2) { if (t === "array [") root.nStage = 3; return }
+        if (root.nStage === 3 && t === "]") { root.nStage = 0; root.finishNotification(); return }
+        var m = line.match(/^\s*string "(.*)"$/)
+        if (!m) return
+        if (root.nStage === 1) {
+          root.nStrings.push(m[1])
+          if (root.nStrings.length === 4) root.nStage = 2
+        } else {
+          root.nActions.push(m[1])
+        }
+      }
+    }
+  }
+  function finishNotification() {
+    var s = nStrings
+    if (s[0] === "omarchy-action" || (s[2] === "" && s[3] === "")) return
+    var actionable = nActions.length >= 2
+    // Silenced means silent: nothing on the island, and the toast stays suppressed.
+    if (stDnd) return
+    tActionLabel = actionable ? (nActions[1] || "Open") : ""
+    showTakeover("notif", s[0].charAt(0).toUpperCase(), s[2], s[3], 0, actionable ? 8000 : 4500)
+    tHasAction = actionable
+    keepToast = actionable
+    if (!actionable) toastKill.restart()
+  }
+  function dismissNotification() { endTakeover(); keepToast = false; toastKill.restart() }
+  function invokeNotification() {
+    Quickshell.execDetached(["omarchy-shell", "-q", "notifications", "invokeAction", "1"])
+    keepToast = false
+    endTakeover()
+  }
+
+  // The island replaces the shell's own toast, so clear it as soon as it lands.
+  // The notification stays in the shell's history.
+  Process { id: killProc; command: ["omarchy-shell", "-q", "notifications", "dismissAll"] }
+  Timer {
+    id: toastKill
+    interval: 60
+    repeat: true
+    property int n: 0
+    onTriggered: { if (!killProc.running) killProc.running = true; if (++n >= 3) { stop(); n = 0 } }
+  }
+
+  // ---- Volume
+  readonly property var sink: Pipewire.defaultAudioSink
+  PwObjectTracker { objects: root.sink ? [root.sink] : [] }
+  readonly property real vol: sink && sink.audio ? sink.audio.volume : -1
+  readonly property bool muted: sink && sink.audio ? sink.audio.muted : false
+  property bool volReady: false
+  Timer { interval: 1500; running: true; onTriggered: root.volReady = true }
+  onVolChanged: if (volReady && vol >= 0) showVolume()
+  onMutedChanged: if (volReady) showVolume()
+  function showVolume() {
+    var v = muted ? 0 : vol
+    showTakeover("volume", muted ? "󰝟" : (v < 0.34 ? "󰕿" : (v < 0.67 ? "󰖀" : "󰕾")),
+      muted ? "Muted" : Math.round(v * 100) + "%", "", Math.min(1, v), 1400)
+  }
+
+  // ---- Brightness
+  property real brightMax: 1
+  property real lastBright: -1
+  FileView {
+    path: "/sys/class/backlight/intel_backlight/max_brightness"
+    onLoaded: root.brightMax = Math.max(1, parseInt(text()))
+  }
+  FileView {
+    path: "/sys/class/backlight/intel_backlight/brightness"
+    watchChanges: true
+    onFileChanged: reload()
+    onLoaded: {
+      var b = parseInt(text())
+      var first = root.lastBright < 0
+      var changed = b !== root.lastBright
+      root.lastBright = b
+      if (first || !changed) return
+      var f = Math.min(1, b / root.brightMax)
+      root.showTakeover("brightness", "󰃠", Math.round(f * 100) + "%", "", f, 1400)
+    }
+  }
+
+  // ---- Workspace switch
+  property string lastWs: ""
+  readonly property string wsName: Hyprland.focusedWorkspace ? String(Hyprland.focusedWorkspace.name) : ""
+  onWsNameChanged: {
+    if (wsName === "") return
+    if (lastWs !== "" && wsName !== lastWs) showTakeover("workspace", "󰍹", wsName, "", 0, 1000)
+    lastWs = wsName
+  }
+
+  // ---- Caps lock: the keyboard LED is the source of truth.
+  property string capsPath: ""
+  property int capsState: -1
+  Process {
+    running: true
+    command: ["sh", "-c", "ls -d /sys/class/leds/*capslock 2>/dev/null | head -1"]
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.capsPath = text.trim() }
+  }
+  // sysfs does not announce LED changes, so look every so often.
+  Timer { interval: 350; repeat: true; running: root.capsPath !== ""; onTriggered: capsFile.reload() }
+  FileView {
+    id: capsFile
+    path: root.capsPath !== "" ? root.capsPath + "/brightness" : ""
+    onLoaded: {
+      var v = parseInt(text()) > 0 ? 1 : 0
+      var first = root.capsState < 0
+      var changed = v !== root.capsState
+      root.capsState = v
+      if (first || !changed) return
+      root.showTakeover("caps", "󰪛", v ? "Caps Lock On" : "Caps Lock Off", "", 0, 1200)
+    }
+  }
+
+  // ---- Privacy: mic and camera in use.
+  property bool micOn: false
+  property bool camOn: false
+  Process {
+    id: privProc
+    command: [Qt.resolvedUrl("priv.sh").toString().replace("file://", "")]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        text.split("\n").forEach(function(l) {
+          if (l.indexOf("mic=") === 0) root.micOn = l.slice(4) === "1"
+          else if (l.indexOf("cam=") === 0) root.camOn = l.slice(4) === "1"
+        })
+      }
+    }
+  }
+  Timer { interval: 2500; running: true; repeat: true; triggeredOnStart: true; onTriggered: if (!privProc.running) privProc.running = true }
+
+  // ---- Status: the bar's indicators, world clocks and weather, folded into the notch.
+  property bool stDnd: false
+  property bool stNight: false
+  property bool stAwake: false
+  property bool stSudo: false
+  property bool stRec: false
+  property int stRem: 0
+  property var clocks: []
+  property string weather: ""
+  // World clocks: set "clocks": [{ "label": "NYC", "tz": "America/New_York" }] in this plugin's settings.
+  readonly property var clockZones: settings && Array.isArray(settings.clocks)
+    ? settings.clocks.filter(function(c) { return c && typeof c.tz === "string" && /^[A-Za-z0-9_+\-\/]+$/.test(c.tz) }).slice(0, 3) : []
+  readonly property var cityNames: clockZones.map(function(c) { return String(c.label || c.tz.split("/").pop()).slice(0, 5) })
+  // Weather is off by default: "weather": true fetches the temperature from wttr.in every 30 minutes.
+  readonly property bool weatherEnabled: !!(settings && settings.weather === true)
+
+  readonly property var statusItems: [
+    { kind: "dnd", label: "Silence notifications",   glyph: "󰂛", on: stDnd,  urgent: false },
+    { kind: "night", label: "Night light", glyph: "󰔎", on: stNight, urgent: false },
+    { kind: "awake", label: "Stay awake", glyph: "󰅶", on: stAwake, urgent: false },
+    { kind: "sudo", label: "Passwordless sudo",  glyph: "󰟵", on: stSudo,  urgent: true },
+    { kind: "rec", label: "Screen recording",   glyph: "󰻂", on: stRec,   urgent: true },
+    { kind: "rem", label: "Reminders",   glyph: "󰢌", on: stRem > 0, urgent: false }
+  ]
+  // Mic and camera are read-only: they show while in use, like the iPhone's dots.
+  readonly property var privacyItems: [
+    { glyph: "󰍬", on: micOn, tint: orange },
+    { glyph: "󰄀", on: camOn, tint: green }
+  ]
+  readonly property int activeCount: statusItems.filter(function(i) { return i.on }).length
+    + privacyItems.filter(function(i) { return i.on }).length
+
+  function pressStatus(kind) {
+    if (kind === "dnd") { stDnd = !stDnd; Quickshell.execDetached(["omarchy", "toggle", "notification", "silencing"]) }
+    else if (kind === "night") { stNight = !stNight; Quickshell.execDetached(["omarchy", "toggle", "nightlight"]) }
+    else if (kind === "awake") { stAwake = !stAwake; Quickshell.execDetached(["omarchy", "toggle", "idle", "toggle"]) }
+    else if (kind === "rem") Quickshell.execDetached(["omarchy-reminder", "-i"])
+    else if (kind === "rec") {
+      if (stRec) Quickshell.execDetached(["omarchy-capture-screenrecording", "--stop-recording"])
+      else Quickshell.execDetached(["omarchy-menu", "toggle", "trigger.capture.screenrecord"])
+    } else if (kind === "sudo") {
+      if (stSudo) Quickshell.execDetached(["omarchy-sudo-passwordless", "--disable"])
+      else Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", "omarchy-sudo-passwordless"])
+      sudoRecheck.restart()
+    }
+    statusRecheck.restart()
+  }
+  Timer { id: statusRecheck; interval: 1500; onTriggered: root.refreshStatus() }
+
+  Process {
+    id: statusProc
+    command: [Qt.resolvedUrl("status.sh").toString().replace("file://", "")].concat(root.clockZones.map(function(c) { return c.tz }))
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var tz = []
+        text.split("\n").forEach(function(l) {
+          if (l.indexOf("rec=") === 0) root.stRec = l.slice(4) === "1"
+          else if (l.indexOf("rem=") === 0) root.stRem = parseInt(l.slice(4)) || 0
+          else if (l.indexOf("tz=") === 0) tz.push(l.slice(3))
+          else if (l.indexOf("dnd=") === 0) root.stDnd = l.slice(4) === "on"
+          else if (l.indexOf("night=") === 0) root.stNight = l.slice(6) === "true"
+          else if (l.indexOf("awake=") === 0) root.stAwake = l.slice(6) === "true"
+        })
+        root.clocks = tz
+      }
+    }
+  }
+  Process {
+    id: sudoProc
+    command: ["omarchy-sudo-passwordless", "--active"]
+    onExited: function(code) { root.stSudo = code === 0 }
+  }
+  Process {
+    id: weatherProc
+    command: ["curl", "-fsS", "--max-time", "8", "https://wttr.in/?format=%t"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: { var t = text.trim(); if (t.length > 0 && t.length < 24 && t.indexOf("<") < 0) root.weather = t }
+    }
+  }
+  function refreshStatus() { if (!statusProc.running) statusProc.running = true }
+  Timer { interval: 30000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refreshStatus() }
+  Timer { interval: 1800000; running: true; repeat: true; triggeredOnStart: true; onTriggered: if (root.weatherEnabled && !weatherProc.running) weatherProc.running = true }
+  Timer { id: sudoRecheck; interval: 4000; onTriggered: if (!sudoProc.running) sudoProc.running = true }
+  Component.onCompleted: sudoProc.running = true
+  onHoveredChanged: {
+    if (hovered) { refreshStatus(); if (!sudoProc.running) sudoProc.running = true }
+    else page = 0
+  }
+
+  // ---- System glance: only sampled while page 1 is on screen.
+  property var cpuHist: []
+  property var netHist: []
+  property real cpuNow: 0
+  property int memNow: 0
+  property real rxRate: 0
+  property real txRate: 0
+  property var lastCpu: null
+  property var lastNet: null
+  property double lastNetAt: 0
+  readonly property int histLen: 24
+
+  function pushHist(arr, v) {
+    var next = arr.concat([v])
+    return next.length > histLen ? next.slice(next.length - histLen) : next
+  }
+  function rate(bytes) {
+    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB/s"
+    if (bytes >= 1024) return Math.round(bytes / 1024) + " KB/s"
+    return Math.round(bytes) + " B/s"
+  }
+  Process {
+    id: sysProc
+    command: [Qt.resolvedUrl("sys.sh").toString().replace("file://", "")]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var now = Date.now()
+        text.split("\n").forEach(function(l) {
+          if (l.indexOf("cpu=") === 0) {
+            var p = l.slice(4).split(" ").map(Number)
+            if (root.lastCpu) {
+              var dt = p[0] - root.lastCpu[0], di = p[1] - root.lastCpu[1]
+              root.cpuNow = dt > 0 ? Math.max(0, Math.min(1, 1 - di / dt)) : 0
+              root.cpuHist = root.pushHist(root.cpuHist, root.cpuNow)
+            }
+            root.lastCpu = p
+          } else if (l.indexOf("mem=") === 0) {
+            root.memNow = parseInt(l.slice(4)) || 0
+          } else if (l.indexOf("net=") === 0) {
+            var n = l.slice(4).split(" ").map(Number)
+            if (root.lastNet && now > root.lastNetAt) {
+              var secs = (now - root.lastNetAt) / 1000
+              root.rxRate = Math.max(0, (n[0] - root.lastNet[0]) / secs)
+              root.txRate = Math.max(0, (n[1] - root.lastNet[1]) / secs)
+              root.netHist = root.pushHist(root.netHist, root.rxRate + root.txRate)
+            }
+            root.lastNet = n
+            root.lastNetAt = now
+          }
+        })
+      }
+    }
+  }
+  Timer {
+    interval: 1500
+    repeat: true
+    running: root.expanded && root.page === 1
+    triggeredOnStart: true
+    onTriggered: if (!sysProc.running) sysProc.running = true
+  }
+
+  // `omarchy-shell maestro.island <fn>`: drive and inspect the island from scripts.
+  ShellIpc {
+    target: "maestro.island"
+    function press(kind: string): string { root.pressStatus(kind); return "ok" }
+    function media(action: string): string {
+      var p = root.player
+      if (!p) return "none"
+      if (action === "prev") p.previous(); else if (action === "next") p.next(); else p.togglePlaying()
+      return "ok"
+    }
+    function expand(on: string): string { root.hovered = on === "1"; return "ok" }
+    function setOpacity(v: string): string { var f = parseFloat(v); if (isNaN(f)) return "invalid"; root.saveOpacity(Math.max(0.3, Math.min(1, f))); return "ok" }
+    function setPage(n: string): string { root.page = parseInt(n) === 1 ? 1 : 0; return "ok" }
+    function scroll(dir: string): string { root.scrollVolume(dir === "up" ? 1 : -1); return "ok" }
+    function state(): string {
+      return JSON.stringify({ dnd: root.stDnd, night: root.stNight, awake: root.stAwake, sudo: root.stSudo,
+        rec: root.stRec, rem: root.stRem, media: root.hasMedia, playing: root.playing, weather: root.weather,
+        mic: root.micOn, cam: root.camOn, caps: root.capsState, page: root.page, pos: root.pos, len: root.len,
+        cpu: root.cpuNow, mem: root.memNow, rx: root.rxRate, tx: root.txRate, hasAction: root.tHasAction,
+        tip: root.tipText, tipPending: root.tipPending, tipCx: root.tipCx, clocks: root.clocks, takeover: root.takeover, expanded: root.expanded, w: root.targetW, h: root.targetH })
+    }
+  }
+
+  function scrollVolume(dir) {
+    Quickshell.execDetached(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "2%" + (dir > 0 ? "+" : "-")])
+  }
+  function launch(cmd) {
+    hovered = false
+    // Wait for the card to fold away so it is not in the screenshot.
+    Quickshell.execDetached(["sh", "-c", "sleep 0.4; exec \"$@\"", "sh"].concat(cmd))
+  }
+
+  // ---- Tooltips: hover an item and its name appears under the notch.
+  property string tipText: ""
+  property string tipPending: ""
+  property var tipItem: null
+  property real tipCx: 0
+  function showTip(text, item) { tipItem = item; tipPending = text; tipTimer.restart() }
+  function hideTip(item) { if (tipItem === item) { tipItem = null; tipTimer.stop(); tipText = "" } }
+  Timer {
+    id: tipTimer
+    interval: 280
+    onTriggered: {
+      if (!root.tipItem) return
+      root.tipCx = root.tipItem.mapToItem(win.contentItem, root.tipItem.width / 2, 0).x
+      root.tipText = root.tipPending
+    }
+  }
+  onPageChanged: { tipItem = null; tipText = "" }
+  onTakeoverChanged: { tipItem = null; tipText = "" }
+
+  // ---- Ambient glow: what the island is currently telling you, in a colour.
+  readonly property color glowColor: {
+    if (takeover === "notif") return accent
+    if (takeover === "caps") return accent
+    if (takeover === "volume" || takeover === "brightness") return fg
+    if (takeover === "workspace") return accent
+    if (stRec) return urgent
+    if (micOn) return orange
+    if (camOn) return green
+    if (playing) return accent
+    return "transparent"
+  }
+  readonly property real glowStrength: takeover !== "" ? 0.55 : (glowColor.a > 0 ? 0.28 : 0)
+
+  // ---- Geometry. The notch is flush with the top edge: it extends `r`
+  //      above the screen so only the bottom corners show as rounded.
+  readonly property real compactW: (hasMedia ? 222 : 132) + activeCount * 20
+  readonly property real compactH: 32
+  readonly property real r: 26   // size of the hidden overshoot above the edge
+
+  readonly property real targetW: {
+    if (takeover === "notif") return tHasAction ? 440 : 380
+    if (takeover === "volume" || takeover === "brightness") return 260
+    if (takeover === "workspace") return 130
+    if (takeover === "caps") return 200
+    if (expanded) return 460
+    return compactW
+  }
+  readonly property real targetH: {
+    if (takeover === "notif") return 64
+    if (takeover === "volume" || takeover === "brightness") return 48
+    if (takeover === "workspace" || takeover === "caps") return 44
+    if (expanded) return page === 1 ? 184 : (hasMedia ? 188 : 140)
+    return compactH
+  }
+  readonly property bool big: takeover !== "" || expanded
+
+  PanelWindow {
+    id: win
+    anchors { top: true }
+    margins.top: 0
+    implicitWidth: 560
+    implicitHeight: 230
+    color: "transparent"
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.layer: WlrLayer.Top
+    WlrLayershell.namespace: "maestro-island"
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    // Only the pill takes input; the glow and corners are visual.
+    mask: Region { item: pill }
+
+    // Glow: a blurred copy of the pill's footprint, behind it.
+    Rectangle {
+      id: glow
+      x: pill.x - 8
+      y: -root.r
+      width: pill.width + 16
+      height: pill.height + 12
+      radius: pill.radius + 8
+      color: root.glowColor
+      opacity: root.glowStrength
+      visible: opacity > 0.01
+      Behavior on opacity { NumberAnimation { duration: Style.duration(260); easing.type: Easing.OutCubic } }
+      Behavior on color { ColorAnimation { duration: Style.duration(260) } }
+      layer.enabled: true
+      layer.effect: MultiEffect { blurEnabled: true; blur: 1.0; blurMax: 28 }
+    }
+
+    // Inverse corners: concave "ears" that let the notch melt into the screen edge.
+    Shape {
+      x: pill.x - 14
+      y: 0
+      width: 14; height: 14
+      ShapePath {
+        fillColor: root.bodyColor; strokeWidth: -1
+        startX: 0; startY: 0
+        PathLine { x: 14; y: 0 }
+        PathLine { x: 14; y: 14 }
+        PathArc { x: 0; y: 0; radiusX: 14; radiusY: 14; direction: PathArc.Counterclockwise }
+      }
+    }
+    Shape {
+      x: pill.x + pill.width
+      y: 0
+      width: 14; height: 14
+      ShapePath {
+        fillColor: root.bodyColor; strokeWidth: -1
+        startX: 14; startY: 0
+        PathLine { x: 0; y: 0 }
+        PathLine { x: 0; y: 14 }
+        PathArc { x: 14; y: 0; radiusX: 14; radiusY: 14; direction: PathArc.Clockwise }
+      }
+    }
+
+    Rectangle {
+      id: pill
+      anchors.horizontalCenter: parent.horizontalCenter
+      y: -root.r
+      color: root.bodyColor
+      clip: true
+      width: root.targetW
+      height: root.targetH + root.r
+      radius: root.big ? 28 : 16
+
+      Behavior on width  { SpringAnimation { spring: 3.2; damping: 0.28; epsilon: 0.25 } }
+      Behavior on height { SpringAnimation { spring: 3.2; damping: 0.28; epsilon: 0.25 } }
+      Behavior on radius { NumberAnimation { duration: Style.duration(260); easing.type: Easing.OutCubic } }
+
+      HoverHandler {
+        onHoveredChanged: {
+          if (hovered) { leaveTimer.stop(); root.hovered = true }
+          else leaveTimer.restart()
+        }
+      }
+
+      // Scroll for volume; a sideways two-finger swipe turns the page (right = system info,
+      // left = back); middle-click mutes. Touchpads send many tiny events, so both axes
+      // are accumulated, and one swipe turns one page however long it coasts.
+      property real hAcc: 0
+      property real vAcc: 0
+      property bool swiped: false
+      WheelHandler {
+        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+        onWheel: function(event) {
+          var dx = event.angleDelta.x, dy = event.angleDelta.y
+          // Shift + scroll turns the page for touchpads that send no sideways scroll.
+          if ((event.modifiers & Qt.ShiftModifier) && dx === 0) { dx = dy; dy = 0 }
+          gestureEnd.restart()
+          if (Math.abs(dx) > Math.abs(dy)) {
+            pill.vAcc = 0
+            if (pill.swiped) return
+            pill.hAcc += dx
+            if (Math.abs(pill.hAcc) >= 60) {
+              // Qt reports a swipe to the right as a negative x delta.
+              root.page = pill.hAcc < 0 ? 1 : 0
+              pill.swiped = true
+              pill.hAcc = 0
+            }
+          } else if (dy !== 0 && !pill.swiped) {
+            pill.hAcc = 0
+            pill.vAcc += dy
+            while (Math.abs(pill.vAcc) >= 120) {
+              root.scrollVolume(pill.vAcc)
+              pill.vAcc -= pill.vAcc > 0 ? 120 : -120
+            }
+          }
+        }
+      }
+      // Click-and-drag sideways works on every touchpad: drag left for the next page.
+      DragHandler {
+        target: null
+        acceptedButtons: Qt.LeftButton
+        xAxis.enabled: true
+        yAxis.enabled: false
+        onTranslationChanged: {
+          if (!active || pill.dragged || !root.expanded || Math.abs(translation.x) < 40) return
+          root.page = translation.x < 0 ? 1 : 0
+          pill.dragged = true
+        }
+        onActiveChanged: if (!active) pill.dragged = false
+      }
+      property bool dragged: false
+      // The gesture is over once the events stop.
+      Timer { id: gestureEnd; interval: 220; onTriggered: { pill.swiped = false; pill.hAcc = 0; pill.vAcc = 0 } }
+      TapHandler {
+        acceptedButtons: Qt.MiddleButton
+        onTapped: Quickshell.execDetached(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+      }
+
+      SystemClock { id: clock; precision: SystemClock.Seconds }
+      readonly property font baseFont: Qt.font({ family: Style.font.family, pixelSize: 13, bold: true })
+
+      // Everything visible lives below the hidden overshoot.
+      Item {
+        id: view
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        height: root.targetH
+        readonly property bool idle: root.takeover === "" && !root.expanded
+        readonly property bool card0: root.takeover === "" && root.expanded && root.page === 0
+        readonly property bool card1: root.takeover === "" && root.expanded && root.page === 1
+
+        // ---- Compact
+        Row {
+          anchors.centerIn: parent
+          spacing: 10
+          opacity: view.idle ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
+
+          // Audio visualizer: animated bars while playing, still bars when paused.
+          Item {
+            visible: root.hasMedia
+            width: 16; height: 14
+            anchors.verticalCenter: parent.verticalCenter
+            Repeater {
+              model: [380, 520, 440, 600]
+              delegate: Rectangle {
+                required property int modelData
+                required property int index
+                x: index * 4.5
+                width: 3; radius: 1.5
+                anchors.verticalCenter: parent.verticalCenter
+                color: root.playing ? root.green : root.dim
+                height: 4
+                SequentialAnimation on height {
+                  running: root.playing && view.idle
+                  loops: Animation.Infinite
+                  NumberAnimation { to: 14; duration: modelData; easing.type: Easing.InOutSine }
+                  NumberAnimation { to: 3; duration: modelData * 0.9; easing.type: Easing.InOutSine }
+                }
+              }
+            }
+          }
+          Text {
+            text: Qt.formatTime(clock.date, "h:mm AP")
+            textFormat: Text.PlainText
+            color: root.fg; font: pill.baseFont
+            anchors.verticalCenter: parent.verticalCenter
+          }
+          Text {
+            visible: root.hasMedia
+            width: 90
+            text: root.hasMedia ? root.player.trackTitle : ""
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            color: root.dim; font.family: Style.font.family; font.pixelSize: 12
+            anchors.verticalCenter: parent.verticalCenter
+          }
+          // Only what is currently on: quiet when nothing is.
+          Repeater {
+            model: root.privacyItems.filter(function(i) { return i.on })
+            delegate: Text {
+              required property var modelData
+              text: modelData.glyph; textFormat: Text.PlainText
+              color: modelData.tint
+              font.family: Style.font.family; font.pixelSize: 13
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+          Repeater {
+            model: root.statusItems.filter(function(i) { return i.on })
+            delegate: Text {
+              required property var modelData
+              text: modelData.glyph; textFormat: Text.PlainText
+              color: modelData.urgent ? root.urgent : root.dim
+              font.family: Style.font.family; font.pixelSize: 13
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+        }
+
+        // ---- Notification takeover
+        Row {
+          anchors { fill: parent; leftMargin: 18; rightMargin: 14 }
+          spacing: 12
+          opacity: root.takeover === "notif" ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(160) } }
+          Rectangle {
+            width: 36; height: 36; radius: 10; color: root.chip
+            anchors.verticalCenter: parent.verticalCenter
+            Text {
+              anchors.centerIn: parent
+              text: root.tIcon; textFormat: Text.PlainText
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 16; font.bold: true
+            }
+          }
+          Column {
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - 48 - (root.tHasAction ? 118 : 36)
+            spacing: 1
+            Text {
+              width: parent.width
+              text: root.tTitle; textFormat: Text.PlainText; elide: Text.ElideRight
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 14; font.bold: true
+            }
+            Text {
+              width: parent.width
+              text: root.tBody; textFormat: Text.PlainText; elide: Text.ElideRight
+              color: root.dim; font.family: Style.font.family; font.pixelSize: 12
+            }
+          }
+          Row {
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 6
+            Rectangle {
+              visible: root.tHasAction
+              height: 28; width: actionText.implicitWidth + 22; radius: 14
+              color: actionArea.pressed ? Qt.darker(root.accent, 1.4) : root.accent
+              Text {
+                id: actionText
+                anchors.centerIn: parent
+                text: root.tActionLabel; textFormat: Text.PlainText
+                color: "#000000"; font.family: Style.font.family; font.pixelSize: 12; font.bold: true
+              }
+              MouseArea { id: actionArea; anchors.fill: parent; onClicked: root.invokeNotification() }
+            }
+            Rectangle {
+              width: 28; height: 28; radius: 14
+              color: closeArea.pressed ? root.chip : "transparent"
+              Text {
+                anchors.centerIn: parent
+                text: "󰅖"; textFormat: Text.PlainText
+                color: root.dim; font.family: Style.font.family; font.pixelSize: 14
+              }
+              MouseArea { id: closeArea; anchors.fill: parent; onClicked: root.dismissNotification() }
+            }
+          }
+        }
+
+        // ---- Volume / brightness takeover
+        Row {
+          anchors { fill: parent; leftMargin: 20; rightMargin: 20 }
+          spacing: 12
+          opacity: root.takeover === "volume" || root.takeover === "brightness" ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(140) } }
+          Text {
+            width: 24
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.tIcon; textFormat: Text.PlainText
+            color: root.fg; font.family: Style.font.family; font.pixelSize: 20
+          }
+          Rectangle {
+            width: parent.width - 24 - 48 - 24; height: 6; radius: 3
+            anchors.verticalCenter: parent.verticalCenter
+            color: root.chip
+            Rectangle {
+              height: parent.height; radius: 3; color: root.fg
+              width: parent.width * root.tValue
+              Behavior on width { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+            }
+          }
+          Text {
+            width: 48
+            anchors.verticalCenter: parent.verticalCenter
+            horizontalAlignment: Text.AlignRight
+            text: root.tTitle; textFormat: Text.PlainText
+            color: root.fg; font: pill.baseFont
+          }
+        }
+
+        // ---- Workspace / caps lock flash
+        Row {
+          anchors.centerIn: parent
+          spacing: 10
+          opacity: root.takeover === "workspace" || root.takeover === "caps" ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
+          Text {
+            text: root.tIcon; textFormat: Text.PlainText
+            color: root.takeover === "caps" ? root.accent : root.dim
+            font.family: Style.font.family; font.pixelSize: 18
+            anchors.verticalCenter: parent.verticalCenter
+          }
+          Text {
+            text: root.tTitle; textFormat: Text.PlainText
+            color: root.fg; font.family: Style.font.family
+            font.pixelSize: root.takeover === "caps" ? 15 : 22; font.bold: true
+            anchors.verticalCenter: parent.verticalCenter
+          }
+        }
+
+        // ================= Hover card, page 0: now playing + status =================
+
+        // Media: art, title, controls
+        Item {
+          x: 16; y: 14; width: parent.width - 32; height: 80
+          opacity: view.card0 && root.hasMedia ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
+
+          Rectangle {
+            id: art
+            width: 80; height: 80; radius: 14; color: root.chip; clip: true
+            Image {
+              anchors.fill: parent
+              source: root.hasMedia ? (root.player.trackArtUrl || "") : ""
+              fillMode: Image.PreserveAspectCrop
+              asynchronous: true
+            }
+          }
+          Column {
+            anchors { left: art.right; leftMargin: 14; right: parent.right; top: parent.top }
+            spacing: 2
+            Text {
+              width: parent.width
+              text: root.hasMedia ? root.player.trackTitle : ""
+              textFormat: Text.PlainText; elide: Text.ElideRight
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 15; font.bold: true
+            }
+            Text {
+              width: parent.width
+              text: root.hasMedia ? root.player.trackArtist : ""
+              textFormat: Text.PlainText; elide: Text.ElideRight
+              color: root.dim; font.family: Style.font.family; font.pixelSize: 12
+            }
+          }
+          Row {
+            anchors { left: art.right; leftMargin: 14; bottom: parent.bottom }
+            spacing: 22
+            Repeater {
+              model: ["prev", "toggle", "next"]
+              delegate: Text {
+                required property string modelData
+                text: modelData === "prev" ? "󰒮" : (modelData === "next" ? "󰒭" : (root.playing ? "󰏤" : "󰐊"))
+                textFormat: Text.PlainText
+                color: ma.pressed ? root.dim : root.fg
+                font.family: Style.font.family; font.pixelSize: 24
+                scale: ma.pressed ? 0.9 : 1
+                Behavior on scale { NumberAnimation { duration: Style.duration(90) } }
+                MouseArea {
+                  id: ma
+                  anchors.fill: parent; anchors.margins: -6
+                  hoverEnabled: true
+                  onEntered: root.showTip(modelData === "prev" ? "Previous" : (modelData === "next" ? "Next" : (root.playing ? "Pause" : "Play")), parent)
+                  onExited: root.hideTip(parent)
+                  onClicked: {
+                    var p = root.player
+                    if (!p) return
+                    if (modelData === "prev") p.previous()
+                    else if (modelData === "next") p.next()
+                    else p.togglePlaying()
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Seek bar with timestamps; click to seek where the player allows it.
+        Item {
+          x: 18; y: 102; width: parent.width - 36; height: 20
+          opacity: view.card0 && root.hasMedia && root.len > 0 ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
+          Text {
+            id: posText
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.fmt(root.pos); textFormat: Text.PlainText
+            color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+          }
+          Text {
+            id: lenText
+            anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+            text: root.fmt(root.len); textFormat: Text.PlainText
+            color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+          }
+          Rectangle {
+            id: track
+            anchors { left: posText.right; right: lenText.left; leftMargin: 8; rightMargin: 8; verticalCenter: parent.verticalCenter }
+            height: 4; radius: 2; color: root.chip
+            Rectangle {
+              height: parent.height; radius: 2; color: root.fg
+              width: root.len > 0 ? parent.width * Math.min(1, root.pos / root.len) : 0
+              Behavior on width { NumberAnimation { duration: Style.duration(300); easing.type: Easing.Linear } }
+            }
+            MouseArea {
+              anchors.fill: parent; anchors.topMargin: -8; anchors.bottomMargin: -8
+              hoverEnabled: true
+              onEntered: root.showTip("Seek", parent)
+              onExited: root.hideTip(parent)
+              onClicked: function(mouse) {
+                var p = root.player
+                if (p && p.canSeek && p.positionSupported && root.len > 0) {
+                  p.position = root.len * Math.max(0, Math.min(1, mouse.x / width))
+                  root.syncPosition()
+                }
+              }
+            }
+          }
+        }
+
+        // Clock card when nothing is playing
+        Column {
+          x: 0; y: 18; width: parent.width
+          spacing: 2
+          opacity: view.card0 && !root.hasMedia ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
+          Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: Qt.formatTime(clock.date, "h:mm:ss AP")
+            textFormat: Text.PlainText
+            color: root.fg; font.family: Style.font.family; font.pixelSize: 26; font.bold: true
+          }
+          Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: Qt.formatDate(clock.date, "dddd, d MMMM")
+            textFormat: Text.PlainText
+            color: root.dim; font.family: Style.font.family; font.pixelSize: 13
+          }
+        }
+
+        // Footer: status toggles on the left, weather and world clocks on the right.
+        Item {
+          anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 18; rightMargin: 18; bottomMargin: 20 }
+          height: 26
+          opacity: view.card0 ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(220) } }
+
+          Row {
+            spacing: 2
+            anchors.verticalCenter: parent.verticalCenter
+            Repeater {
+              model: root.statusItems
+              delegate: Rectangle {
+                required property var modelData
+                width: 24; height: 24; radius: 12
+                color: modelData.on ? (modelData.urgent ? Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.25) : root.chip) : "transparent"
+                Text {
+                  anchors.centerIn: parent
+                  text: modelData.glyph; textFormat: Text.PlainText
+                  color: modelData.on ? (modelData.urgent ? root.urgent : root.fg) : Qt.rgba(root.dim.r, root.dim.g, root.dim.b, 0.55)
+                  font.family: Style.font.family; font.pixelSize: 13
+                }
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  onEntered: root.showTip(modelData.label + (modelData.on ? " · on" : " · off"), parent)
+                  onExited: root.hideTip(parent)
+                  onClicked: root.pressStatus(modelData.kind)
+                }
+              }
+            }
+          }
+
+          Text {
+            anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+            textFormat: Text.PlainText
+            MouseArea { anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton; onEntered: root.showTip("Weather and world clocks", parent); onExited: root.hideTip(parent) }
+            color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+            text: {
+              var parts = []
+              if (root.weatherEnabled && root.weather !== "") parts.push(root.weather)
+              for (var i = 0; i < root.clocks.length && i < root.cityNames.length; i++)
+                parts.push(root.cityNames[i] + " " + root.clocks[i])
+              return parts.join("   ")
+            }
+          }
+        }
+
+        // ================= Hover card, page 1: quick launch + system glance =================
+
+        Row {
+          x: 0; y: 16; width: parent.width
+          spacing: 14
+          leftPadding: (parent.width - (6 * 40 + 5 * 14)) / 2
+          opacity: view.card1 ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
+          Repeater {
+            model: [
+              { g: "󰹑", n: "Screenshot", c: ["omarchy", "capture", "screenshot"] },
+              { g: "󰈊", n: "Color picker", c: ["hyprpicker", "-a"] },
+              { g: "󰅌", n: "Clipboard history", c: ["omarchy", "menu", "clipboard"] },
+              { g: "󰞅", n: "Emoji picker", c: ["omarchy", "menu", "emoji"] },
+              { g: "󰊄", n: "Copy text from screen", c: ["omarchy", "capture", "text"] },
+              { g: "󰌾", n: "Lock screen", c: ["omarchy", "system", "lock"] }
+            ]
+            delegate: Rectangle {
+              required property var modelData
+              width: 40; height: 40; radius: 20
+              color: qa.pressed ? root.accent : root.chip
+              scale: qa.pressed ? 0.92 : 1
+              Behavior on scale { NumberAnimation { duration: Style.duration(90) } }
+              Text {
+                anchors.centerIn: parent
+                text: modelData.g; textFormat: Text.PlainText
+                color: qa.pressed ? "#000000" : root.fg
+                font.family: Style.font.family; font.pixelSize: 18
+              }
+              MouseArea {
+                id: qa
+                anchors.fill: parent
+                hoverEnabled: true
+                onEntered: root.showTip(modelData.n, parent)
+                onExited: root.hideTip(parent)
+                onClicked: root.launch(modelData.c)
+              }
+            }
+          }
+        }
+
+        // System glance: CPU sparkline, memory bar, network rates.
+        Row {
+          x: 18; y: 72; width: parent.width - 36; height: 52
+          spacing: 14
+          opacity: view.card1 ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
+
+          Item {
+            width: (parent.width - 28) / 3; height: parent.height
+            Text {
+              text: "CPU"; textFormat: Text.PlainText
+              color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+            }
+            Text {
+              anchors.right: parent.right
+              text: Math.round(root.cpuNow * 100) + "%"; textFormat: Text.PlainText
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 11; font.bold: true
+            }
+            Row {
+              anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+              height: 32
+              spacing: 1
+              Repeater {
+                model: root.histLen
+                delegate: Rectangle {
+                  required property int index
+                  readonly property real v: {
+                    var i = index - (root.histLen - root.cpuHist.length)
+                    return i >= 0 ? root.cpuHist[i] : 0
+                  }
+                  width: (parent.width - (root.histLen - 1)) / root.histLen
+                  height: Math.max(2, v * 32)
+                  anchors.bottom: parent.bottom
+                  radius: 1
+                  color: v > 0.8 ? root.urgent : root.accent
+                  opacity: v > 0 ? 1 : 0.25
+                }
+              }
+            }
+          }
+
+          Item {
+            width: (parent.width - 28) / 3; height: parent.height
+            Text {
+              text: "RAM"; textFormat: Text.PlainText
+              color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+            }
+            Text {
+              anchors.right: parent.right
+              text: root.memNow + "%"; textFormat: Text.PlainText
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 11; font.bold: true
+            }
+            Rectangle {
+              anchors { left: parent.left; right: parent.right; bottom: parent.bottom; bottomMargin: 12 }
+              height: 8; radius: 4; color: root.chip
+              Rectangle {
+                height: parent.height; radius: 4
+                color: root.memNow > 85 ? root.urgent : root.accent
+                width: parent.width * root.memNow / 100
+                Behavior on width { NumberAnimation { duration: Style.duration(300); easing.type: Easing.OutCubic } }
+              }
+            }
+          }
+
+          Item {
+            width: (parent.width - 28) / 3; height: parent.height
+            Text {
+              text: "NET"; textFormat: Text.PlainText
+              color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+            }
+            Column {
+              anchors { right: parent.right; bottom: parent.bottom }
+              spacing: 3
+              Text {
+                anchors.right: parent.right
+                text: "↓ " + root.rate(root.rxRate); textFormat: Text.PlainText
+                color: root.fg; font.family: Style.font.family; font.pixelSize: 11
+              }
+              Text {
+                anchors.right: parent.right
+                text: "↑ " + root.rate(root.txRate); textFormat: Text.PlainText
+                color: root.dim; font.family: Style.font.family; font.pixelSize: 11
+              }
+            }
+          }
+        }
+
+        // Opacity: drag to change how see-through the notch is; saved to shell.json on release.
+        Row {
+          x: 18; y: 134; width: parent.width - 36; height: 20
+          spacing: 10
+          opacity: view.card1 ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
+          Text {
+            id: opLabel
+            anchors.verticalCenter: parent.verticalCenter
+            text: "Opacity"; textFormat: Text.PlainText
+            color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+          }
+          Item {
+            id: opTrack
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - opLabel.width - opValue.width - 20; height: 20
+            readonly property real lo: 0.3
+            readonly property real frac: (root.bodyOpacity - lo) / (1 - lo)
+            Rectangle {
+              anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
+              height: 4; radius: 2; color: root.chip
+              Rectangle { width: parent.width * Math.max(0, Math.min(1, opTrack.frac)); height: parent.height; radius: 2; color: root.fg }
+            }
+            Rectangle {
+              x: opTrack.width * Math.max(0, Math.min(1, opTrack.frac)) - width / 2
+              anchors.verticalCenter: parent.verticalCenter
+              width: 12; height: 12; radius: 6; color: root.fg
+              scale: opMouse.pressed ? 1.15 : 1
+              Behavior on scale { NumberAnimation { duration: Style.duration(90) } }
+            }
+            MouseArea {
+              id: opMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              function setFrom(mx) {
+                var f = Math.max(0, Math.min(1, mx / opTrack.width))
+                root.dragOpacity = opTrack.lo + f * (1 - opTrack.lo)
+              }
+              onEntered: root.showTip("Notch opacity", opTrack)
+              onExited: root.hideTip(opTrack)
+              onPressed: function(m) { setFrom(m.x) }
+              onPositionChanged: function(m) { if (pressed) setFrom(m.x) }
+              onReleased: if (root.dragOpacity >= 0) root.saveOpacity(root.dragOpacity)
+              onCanceled: if (root.dragOpacity >= 0) root.saveOpacity(root.dragOpacity)
+            }
+          }
+          Text {
+            id: opValue
+            anchors.verticalCenter: parent.verticalCenter
+            width: 30; horizontalAlignment: Text.AlignRight
+            text: Math.round(root.bodyOpacity * 100) + "%"; textFormat: Text.PlainText
+            color: root.fg; font.family: Style.font.family; font.pixelSize: 11
+          }
+        }
+
+        // Page dots, shared by both cards; click to switch.
+        Row {
+          anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 7 }
+          spacing: 6
+          opacity: root.takeover === "" && root.expanded ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
+          Repeater {
+            model: 2
+            delegate: Rectangle {
+              required property int index
+              width: root.page === index ? 14 : 5; height: 5; radius: 2.5
+              color: root.page === index ? root.fg : root.dim
+              Behavior on width { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+              MouseArea {
+                anchors.fill: parent; anchors.margins: -6
+                hoverEnabled: true
+                onEntered: root.showTip(index === 0 ? "Now playing" : "System info", parent)
+                onExited: root.hideTip(parent)
+                onClicked: root.page = index
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Tooltip bubble: visual only, outside the input mask.
+    Rectangle {
+      id: tip
+      opacity: root.tipText !== "" && root.expanded && root.takeover === "" ? 1 : 0
+      visible: opacity > 0.01
+      Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+      width: tipLabel.implicitWidth + 20
+      height: tipLabel.implicitHeight + 10
+      radius: height / 2
+      color: root.bodyColor
+      border.width: 1
+      border.color: root.chip
+      x: Math.max(4, Math.min(win.width - width - 4, root.tipCx - width / 2))
+      y: pill.y + pill.height + 6
+      Text {
+        id: tipLabel
+        anchors.centerIn: parent
+        text: root.tipText; textFormat: Text.PlainText
+        color: root.fg; font.family: Style.font.family; font.pixelSize: 11
+      }
+    }
+  }
+}
