@@ -20,7 +20,17 @@ showing the clock and expands on hover or click.
 omarchy plugin add https://github.com/Fantomas175/omarchy-island-plugin --enable
 ```
 
-Remove with `omarchy plugin remove maestro.island`.
+## Remove
+
+```sh
+omarchy plugin disable maestro.island   # turn it off, keep the files
+omarchy plugin remove maestro.island    # disable and delete the plugin folder
+```
+
+The shell's own toasts and notifications return as soon as the island is
+disabled. The plugin stores nothing outside `~/.config/omarchy/`. Removing it
+leaves its entry in `~/.config/omarchy/shell.json` (your opacity, clocks and
+weather settings); delete that entry by hand if you want it gone.
 
 ## Settings
 
