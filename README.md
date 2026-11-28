@@ -2,7 +2,8 @@
 
 A Dynamic Island style pill for the Omarchy shell. It floats just below the
 top edge, idles as a small capsule showing the clock, and expands on hover or
-click.
+click. When idle it tucks itself up into the edge (3px sliver) so it stays out
+of the way; hover the sliver to bring it back.
 
 ![The Island pill expanded, showing the clock, date, status toggles](preview.png)
 
@@ -64,6 +65,7 @@ The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edi
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `opacity` | `0.7` | Pill background opacity, 0.3 to 1. Also adjustable with the Opacity slider on the pill's second card (hover the pill and swipe or click the page dots); the slider saves here. |
+| `autoHide` | `true` | Tuck the pill up into the top edge when idle, leaving a 3px sliver, so it does not cover app content; hover the sliver (or change the volume) to bring it back. Set to `false` to keep the pill always visible. |
 | `lyrics` | `false` | Live lyrics on a third card, highlighted in time with the track; tap a line to seek. Looks each track up on `https://lrclib.net` once while it plays, using the player's track metadata. |
 | `weather` | `false` | Show the current temperature. Fetches `https://wttr.in/?format=%t` every 30 minutes; your IP is visible to that service. |
 | `clocks` | `[]` | Up to 3 world clocks. `tz` is an IANA timezone name. |

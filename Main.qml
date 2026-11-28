@@ -581,7 +581,7 @@ Item {
         cpu: root.cpuNow, mem: root.memNow, rx: root.rxRate, tx: root.txRate, hasAction: root.tHasAction,
         tip: root.tipText, tipPending: root.tipPending, tipCx: root.tipCx, clocks: root.clocks, takeover: root.takeover, expanded: root.expanded, w: root.targetW, h: root.targetH,
         lyrics: root.lyricsEnabled, lyricIdx: root.lyricIndex, lyricLines: root.hasSyncedLines ? root.lyrics.lines.length : 0,
-        wifi: root.wifiLabel, bt: root.btLabel, bright: Math.round(Math.max(0, root.brightVal) * 100),
+        wifi: root.wifiLabel, bt: root.btLabel, bright: Math.round(Math.max(0, root.brightVal) * 100), tucked: root.tucked,
         controls: root.panelControls.map(function(c) { return c.id }) })
     }
   }
@@ -719,6 +719,15 @@ Item {
   readonly property real compactH: 32
   readonly property real topGap: 4   // gap between the screen edge and the pill
 
+  // ---- Auto-hide: with nothing to show, the pill tucks itself up into the
+  //      top edge with a few pixels showing, so it stops covering app
+  //      content. Hovering the sliver -- or any takeover -- slides it back
+  //      down. Set "autoHide": false in this plugin's settings to keep it
+  //      always out.
+  readonly property bool autoHide: !(settings && settings.autoHide === false)
+  readonly property real tuckedPeek: 3
+  readonly property bool tucked: autoHide && takeover === "" && !expanded
+
   readonly property real targetW: {
     if (takeover === "notif") return tHasAction ? 440 : 380
     if (takeover === "volume" || takeover === "brightness") return 260
@@ -746,8 +755,26 @@ Item {
     WlrLayershell.layer: WlrLayer.Top
     WlrLayershell.namespace: "maestro-island"
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-    // Only the pill takes input; the glow and tooltip are visual.
-    mask: Region { item: pill }
+    // Only the hit zone takes input: the pill plus, while it is down, the
+    // sliver of gap above it, so a cursor resting at the top edge does not
+    // make the pill oscillate between tucked and shown. Glow and tooltip
+    // are visual only.
+    mask: Region { item: hitZone }
+
+    Item {
+      id: hitZone
+      x: pill.x
+      y: 0
+      width: pill.width
+      height: pill.y + pill.height
+
+      HoverHandler {
+        onHoveredChanged: {
+          if (hovered) { leaveTimer.stop(); root.hovered = true }
+          else leaveTimer.restart()
+        }
+      }
+    }
 
     // Glow: a blurred copy of the pill's footprint, behind it.
     Rectangle {
@@ -769,7 +796,8 @@ Item {
     Rectangle {
       id: pill
       anchors.horizontalCenter: parent.horizontalCenter
-      y: root.topGap
+      // Tucked: the pill rides up past the edge with only the sliver showing.
+      y: root.tucked ? root.tuckedPeek - root.compactH : root.topGap
       color: root.bodyColor
       clip: true
       width: root.targetW
@@ -777,16 +805,10 @@ Item {
       // A capsule while idle; expanded states stay generously rounded.
       radius: Math.min(root.targetH / 2, 28)
 
+      Behavior on y      { NumberAnimation { duration: Style.duration(root.tucked ? 150 : 220); easing.type: Easing.OutCubic } }
       Behavior on width  { SpringAnimation { spring: 3.2; damping: 0.28; epsilon: 0.25 } }
       Behavior on height { SpringAnimation { spring: 3.2; damping: 0.28; epsilon: 0.25 } }
       Behavior on radius { NumberAnimation { duration: Style.duration(260); easing.type: Easing.OutCubic } }
-
-      HoverHandler {
-        onHoveredChanged: {
-          if (hovered) { leaveTimer.stop(); root.hovered = true }
-          else leaveTimer.restart()
-        }
-      }
 
       // Scroll for volume; a sideways two-finger swipe turns the page (right = system info,
       // left = back); middle-click mutes. Touchpads send many tiny events, so both axes
