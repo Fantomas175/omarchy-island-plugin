@@ -581,6 +581,7 @@ Item {
         cpu: root.cpuNow, mem: root.memNow, rx: root.rxRate, tx: root.txRate, hasAction: root.tHasAction,
         tip: root.tipText, tipPending: root.tipPending, tipCx: root.tipCx, clocks: root.clocks, takeover: root.takeover, expanded: root.expanded, w: root.targetW, h: root.targetH,
         lyrics: root.lyricsEnabled, lyricIdx: root.lyricIndex, lyricLines: root.hasSyncedLines ? root.lyrics.lines.length : 0,
+        pillW: Math.round(pill.width), pillY: Math.round(pill.y),
         wifi: root.wifiLabel, bt: root.btLabel, bright: Math.round(Math.max(0, root.brightVal) * 100), tucked: root.tucked, home: root.desktopEmpty, peek: root.peek,
         controls: root.panelControls.map(function(c) { return c.id }) })
     }
@@ -854,31 +855,47 @@ Item {
       property real hAcc: 0
       property real vAcc: 0
       property bool swiped: false
+      // Two handlers, one per wheel axis: WheelHandler's orientation
+      // defaults to vertical, so a single handler never sees the events a
+      // two-finger sideways swipe sends -- the page turn simply never ran.
       WheelHandler {
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+        orientation: Qt.Horizontal
         onWheel: function(event) {
-          var dx = event.angleDelta.x, dy = event.angleDelta.y
-          // Shift + scroll turns the page for touchpads that send no sideways scroll.
-          if ((event.modifiers & Qt.ShiftModifier) && dx === 0) { dx = dy; dy = 0 }
           gestureEnd.restart()
-          if (Math.abs(dx) > Math.abs(dy)) {
-            pill.vAcc = 0
-            if (pill.swiped) return
-            pill.hAcc += dx
+          if (pill.swiped || root.takeover !== "") return
+          pill.hAcc += event.angleDelta.x
+          if (Math.abs(pill.hAcc) >= 60) {
+            // Qt reports a swipe to the right as a negative x delta.
+            root.page = pill.hAcc < 0 ? (root.page + 1) % root.pageCount
+              : (root.page + root.pageCount - 1) % root.pageCount
+            pill.swiped = true
+            pill.hAcc = 0
+          }
+        }
+      }
+      WheelHandler {
+        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+        orientation: Qt.Vertical
+        onWheel: function(event) {
+          var dy = event.angleDelta.y
+          gestureEnd.restart()
+          // Shift + scroll turns the page for touchpads that send no
+          // sideways events at all.
+          if ((event.modifiers & Qt.ShiftModifier) && dy !== 0 && !pill.swiped) {
+            pill.hAcc += dy
             if (Math.abs(pill.hAcc) >= 60) {
-              // Qt reports a swipe to the right as a negative x delta.
               root.page = pill.hAcc < 0 ? (root.page + 1) % root.pageCount
                 : (root.page + root.pageCount - 1) % root.pageCount
               pill.swiped = true
               pill.hAcc = 0
             }
-          } else if (dy !== 0 && !pill.swiped) {
-            pill.hAcc = 0
-            pill.vAcc += dy
-            while (Math.abs(pill.vAcc) >= 120) {
-              root.scrollVolume(pill.vAcc)
-              pill.vAcc -= pill.vAcc > 0 ? 120 : -120
-            }
+            return
+          }
+          pill.vAcc += dy
+          while (Math.abs(pill.vAcc) >= 120) {
+            root.scrollVolume(pill.vAcc)
+            pill.vAcc -= pill.vAcc > 0 ? 120 : -120
           }
         }
       }
@@ -889,7 +906,8 @@ Item {
         xAxis.enabled: true
         yAxis.enabled: false
         onTranslationChanged: {
-          if (!active || pill.dragged || !root.expanded || Math.abs(translation.x) < 40) return
+          if (!active || pill.dragged || !root.expanded || root.takeover !== ""
+              || Math.abs(translation.x) < 40) return
           root.page = translation.x < 0 ? (root.page + 1) % root.pageCount
             : (root.page + root.pageCount - 1) % root.pageCount
           pill.dragged = true
