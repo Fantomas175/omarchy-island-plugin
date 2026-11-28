@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "maestro.island",
   "name": "Island",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Ezz El Dine Ayman",
-  "description": "Dynamic Island style notch: clock that expands into media controls, status toggles, notifications and volume/brightness takeovers.",
+  "description": "Dynamic Island style pill: clock that expands into media controls, status toggles, notifications, volume/brightness takeovers and the bar's panel controls.",
   "kinds": [
     "service"
   ],

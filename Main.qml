@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Effects
-import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
@@ -10,10 +9,10 @@ import Quickshell.Services.Pipewire
 import qs.Commons
 import qs.Commons as Commons
 
-// A Dynamic Island for the top of the bar: a notch flush with the screen edge
-// that idles as a clock and takes over for notifications, volume, brightness,
-// workspace switches and caps lock. Hover for media, status, quick launch and
-// a system glance; scroll on it for volume.
+// A Dynamic Island for the top of the bar: a floating pill that hangs just
+// below the screen edge, idles as a clock and takes over for notifications,
+// volume, brightness, workspace switches and caps lock. Hover for media,
+// status, quick launch and a system glance; scroll on it for volume.
 Item {
   id: root
   property var shell: null
@@ -32,15 +31,29 @@ Item {
       try {
         var cfg = JSON.parse(text())
         var list = cfg && Array.isArray(cfg.plugins) ? cfg.plugins : []
-        for (var i = 0; i < list.length; i++)
-          if (list[i] && list[i].id === root.pluginId) { root.settings = list[i]; return }
         root.settings = ({})
+        for (var i = 0; i < list.length; i++)
+          if (list[i] && list[i].id === root.pluginId) { root.settings = list[i]; break }
+        // Which widgets are placed on the bar: a panel chip only makes sense
+        // when the widget that owns the panel is actually up there.
+        var ids = ({})
+        var layout = cfg && cfg.bar && cfg.bar.layout ? cfg.bar.layout : null
+        if (layout) for (var section in layout) {
+          var entries = layout[section]
+          if (!Array.isArray(entries)) continue
+          for (var j = 0; j < entries.length; j++) {
+            var entry = entries[j]
+            var eid = entry && typeof entry === "object" ? entry.id : entry
+            if (typeof eid === "string" && eid !== "") ids[eid] = true
+          }
+        }
+        root.barWidgetIds = ids
       } catch (e) { /* keep the last good settings while the file is mid-write */ }
     }
   }
 
-  // ---- Theme. The notch itself stays black; everything on it follows the theme.
-  // The notch is black whatever the theme, so theme text colours are lifted to a minimum
+  // ---- Theme. The pill itself stays black; everything on it follows the theme.
+  // The pill is black whatever the theme, so theme text colours are lifted to a minimum
   // lightness to stay readable on it (a muted grey or a light theme's dark text would vanish).
   function lift(c, minL) { return Qt.hsla(c.hslHue, c.hslSaturation, Math.max(c.hslLightness, minL), 1) }
   readonly property color fg: lift(Commons.Color.foreground, 0.88)
@@ -49,7 +62,7 @@ Item {
   readonly property color urgent: Commons.Color.urgent
   readonly property color orange: "#ff9f0a"
   readonly property color green: "#30d158"
-  // Notch transparency, 0 (invisible) to 1 (solid). Adjust it with the slider on the second
+  // Pill transparency, 0 (invisible) to 1 (solid). Adjust it with the slider on the second
   // card, or set "opacity" in this plugin's settings. dragOpacity follows the slider while held.
   property real dragOpacity: -1
   readonly property real bodyOpacity: dragOpacity >= 0 ? dragOpacity
@@ -113,7 +126,7 @@ Item {
   property bool keepToast: false
   property bool hovered: false
   property bool peek: false
-  property int page: 0               // hover card: 0 = now playing + status, 1 = launch + system
+  property int page: 0               // hover card: 0 = now playing + status, 1 = controls + launch + system
   readonly property bool expanded: hovered || peek
 
   function showTakeover(kind, icon, title, body, value, ms) {
@@ -288,7 +301,7 @@ Item {
   }
   Timer { interval: 2500; running: true; repeat: true; triggeredOnStart: true; onTriggered: if (!privProc.running) privProc.running = true }
 
-  // ---- Status: the bar's indicators, world clocks and weather, folded into the notch.
+  // ---- Status: the bar's indicators, world clocks and weather, folded into the pill.
   property bool stDnd: false
   property bool stNight: false
   property bool stAwake: false
@@ -455,12 +468,22 @@ Item {
     function setOpacity(v: string): string { var f = parseFloat(v); if (isNaN(f)) return "invalid"; root.saveOpacity(Math.max(0.3, Math.min(1, f))); return "ok" }
     function setPage(n: string): string { root.page = parseInt(n) === 1 ? 1 : 0; return "ok" }
     function scroll(dir: string): string { root.scrollVolume(dir === "up" ? 1 : -1); return "ok" }
+    // `panel wifi` (or the raw widget id, omarchy.network) opens that bar panel.
+    function panel(name: string): string {
+      var map = { wifi: "omarchy.network", network: "omarchy.network", bluetooth: "omarchy.bluetooth",
+        volume: "omarchy.audio", audio: "omarchy.audio", ai: "omarchy.agents", agents: "omarchy.agents",
+        power: "omarchy.power", display: "omarchy.monitor", monitor: "omarchy.monitor" }
+      var target = map[String(name || "").toLowerCase()] || String(name || "")
+      root.openPanel(target)
+      return "ok"
+    }
     function state(): string {
       return JSON.stringify({ dnd: root.stDnd, night: root.stNight, awake: root.stAwake, sudo: root.stSudo,
         rec: root.stRec, rem: root.stRem, media: root.hasMedia, playing: root.playing, weather: root.weather,
         mic: root.micOn, cam: root.camOn, caps: root.capsState, page: root.page, pos: root.pos, len: root.len,
         cpu: root.cpuNow, mem: root.memNow, rx: root.rxRate, tx: root.txRate, hasAction: root.tHasAction,
-        tip: root.tipText, tipPending: root.tipPending, tipCx: root.tipCx, clocks: root.clocks, takeover: root.takeover, expanded: root.expanded, w: root.targetW, h: root.targetH })
+        tip: root.tipText, tipPending: root.tipPending, tipCx: root.tipCx, clocks: root.clocks, takeover: root.takeover, expanded: root.expanded, w: root.targetW, h: root.targetH,
+        controls: root.panelControls.map(function(c) { return c.id }) })
     }
   }
 
@@ -473,7 +496,38 @@ Item {
     Quickshell.execDetached(["sh", "-c", "sleep 0.4; exec \"$@\"", "sh"].concat(cmd))
   }
 
-  // ---- Tooltips: hover an item and its name appears under the notch.
+  // ---- Panel controls: chips that open the bar's own panels (Wi-Fi,
+  //      Bluetooth, volume, AI usage, power, display) so the top bar does not
+  //      have to be touched at all. A chip is offered only when its widget is
+  //      actually on the bar: the panel opens from that widget's slot, so
+  //      summoning a panel whose widget is not placed finds nothing.
+  property var barWidgetIds: ({})
+  function hasBarEntry(id) {
+    var short = String(id).split(".").pop()
+    for (var key in barWidgetIds) {
+      if (key === id) return true
+      // A clone keeps the trailing name: kushal.network for omarchy.network.
+      if (key.indexOf("." + short) === key.length - short.length - 1) return true
+    }
+    return false
+  }
+  readonly property var panelCatalog: [
+    { id: "omarchy.network", glyph: "󰤨", label: "Wi-Fi" },
+    { id: "omarchy.bluetooth", glyph: "󰂯", label: "Bluetooth" },
+    { id: "omarchy.audio", glyph: "", label: "Volume" },
+    { id: "omarchy.agents", glyph: "󱚣", label: "AI usage" },
+    { id: "omarchy.power", glyph: "󰁹", label: "Power" },
+    { id: "omarchy.monitor", glyph: "󰃠", label: "Display" }
+  ]
+  readonly property var panelControls: panelCatalog.filter(function(c) { return hasBarEntry(c.id) })
+  function openPanel(id) {
+    hovered = false
+    // The shell summons the widget's panel over IPC; it answers "unknown"
+    // into its own log when the widget is gone, so a stale chip is harmless.
+    Quickshell.execDetached(["omarchy-shell", "shell", "summon", id])
+  }
+
+  // ---- Tooltips: hover an item and its name appears under the pill.
   property string tipText: ""
   property string tipPending: ""
   property var tipItem: null
@@ -506,11 +560,11 @@ Item {
   }
   readonly property real glowStrength: takeover !== "" ? 0.55 : (glowColor.a > 0 ? 0.28 : 0)
 
-  // ---- Geometry. The notch is flush with the top edge: it extends `r`
-  //      above the screen so only the bottom corners show as rounded.
+  // ---- Geometry. The island is a floating pill: a capsule a few pixels below
+  //      the screen edge that grows downward when it has something to say.
   readonly property real compactW: (hasMedia ? 222 : 132) + activeCount * 20
   readonly property real compactH: 32
-  readonly property real r: 26   // size of the hidden overshoot above the edge
+  readonly property real topGap: 4   // gap between the screen edge and the pill
 
   readonly property real targetW: {
     if (takeover === "notif") return tHasAction ? 440 : 380
@@ -524,30 +578,29 @@ Item {
     if (takeover === "notif") return 64
     if (takeover === "volume" || takeover === "brightness") return 48
     if (takeover === "workspace" || takeover === "caps") return 44
-    if (expanded) return page === 1 ? 184 : (hasMedia ? 188 : 140)
+    if (expanded) return page === 1 ? 210 : (hasMedia ? 188 : 140)
     return compactH
   }
-  readonly property bool big: takeover !== "" || expanded
 
   PanelWindow {
     id: win
     anchors { top: true }
     margins.top: 0
     implicitWidth: 560
-    implicitHeight: 230
+    implicitHeight: 260
     color: "transparent"
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.layer: WlrLayer.Top
     WlrLayershell.namespace: "maestro-island"
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-    // Only the pill takes input; the glow and corners are visual.
+    // Only the pill takes input; the glow and tooltip are visual.
     mask: Region { item: pill }
 
     // Glow: a blurred copy of the pill's footprint, behind it.
     Rectangle {
       id: glow
       x: pill.x - 8
-      y: -root.r
+      y: pill.y - 6
       width: pill.width + 16
       height: pill.height + 12
       radius: pill.radius + 8
@@ -560,41 +613,16 @@ Item {
       layer.effect: MultiEffect { blurEnabled: true; blur: 1.0; blurMax: 28 }
     }
 
-    // Inverse corners: concave "ears" that let the notch melt into the screen edge.
-    Shape {
-      x: pill.x - 14
-      y: 0
-      width: 14; height: 14
-      ShapePath {
-        fillColor: root.bodyColor; strokeWidth: -1
-        startX: 0; startY: 0
-        PathLine { x: 14; y: 0 }
-        PathLine { x: 14; y: 14 }
-        PathArc { x: 0; y: 0; radiusX: 14; radiusY: 14; direction: PathArc.Counterclockwise }
-      }
-    }
-    Shape {
-      x: pill.x + pill.width
-      y: 0
-      width: 14; height: 14
-      ShapePath {
-        fillColor: root.bodyColor; strokeWidth: -1
-        startX: 14; startY: 0
-        PathLine { x: 0; y: 0 }
-        PathLine { x: 0; y: 14 }
-        PathArc { x: 14; y: 0; radiusX: 14; radiusY: 14; direction: PathArc.Clockwise }
-      }
-    }
-
     Rectangle {
       id: pill
       anchors.horizontalCenter: parent.horizontalCenter
-      y: -root.r
+      y: root.topGap
       color: root.bodyColor
       clip: true
       width: root.targetW
-      height: root.targetH + root.r
-      radius: root.big ? 28 : 16
+      height: root.targetH
+      // A capsule while idle; expanded states stay generously rounded.
+      radius: Math.min(root.targetH / 2, 28)
 
       Behavior on width  { SpringAnimation { spring: 3.2; damping: 0.28; epsilon: 0.25 } }
       Behavior on height { SpringAnimation { spring: 3.2; damping: 0.28; epsilon: 0.25 } }
@@ -664,11 +692,10 @@ Item {
       SystemClock { id: clock; precision: SystemClock.Seconds }
       readonly property font baseFont: Qt.font({ family: Style.font.family, pixelSize: 13, bold: true })
 
-      // Everything visible lives below the hidden overshoot.
+      // Everything visible lives inside the pill itself.
       Item {
         id: view
-        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-        height: root.targetH
+        anchors.fill: parent
         readonly property bool idle: root.takeover === "" && !root.expanded
         readonly property bool card0: root.takeover === "" && root.expanded && root.page === 0
         readonly property bool card1: root.takeover === "" && root.expanded && root.page === 1
@@ -1035,10 +1062,44 @@ Item {
           }
         }
 
-        // ================= Hover card, page 1: quick launch + system glance =================
+        // ================= Hover card, page 1: panel controls + quick launch + system =================
 
+        // Panel controls: tap to open the bar's own panel for that widget.
         Row {
           x: 0; y: 16; width: parent.width
+          spacing: 14
+          leftPadding: (parent.width - (root.panelControls.length * 40 + Math.max(0, root.panelControls.length - 1) * 14)) / 2
+          opacity: view.card1 ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
+          Repeater {
+            model: root.panelControls
+            delegate: Rectangle {
+              required property var modelData
+              width: 40; height: 40; radius: 20
+              color: pca.pressed ? root.accent : root.chip
+              scale: pca.pressed ? 0.92 : 1
+              Behavior on scale { NumberAnimation { duration: Style.duration(90) } }
+              Text {
+                anchors.centerIn: parent
+                text: modelData.glyph; textFormat: Text.PlainText
+                color: pca.pressed ? "#000000" : root.fg
+                font.family: Style.font.family; font.pixelSize: 18
+              }
+              MouseArea {
+                id: pca
+                anchors.fill: parent
+                hoverEnabled: true
+                onEntered: root.showTip(modelData.label, parent)
+                onExited: root.hideTip(parent)
+                onClicked: root.openPanel(modelData.id)
+              }
+            }
+          }
+        }
+
+        Row {
+          x: 0; y: 64; width: parent.width
           spacing: 14
           leftPadding: (parent.width - (6 * 40 + 5 * 14)) / 2
           opacity: view.card1 ? 1 : 0
@@ -1079,7 +1140,7 @@ Item {
 
         // System glance: CPU sparkline, memory bar, network rates.
         Row {
-          x: 18; y: 72; width: parent.width - 36; height: 52
+          x: 18; y: 112; width: parent.width - 36; height: 52
           spacing: 14
           opacity: view.card1 ? 1 : 0
           visible: opacity > 0
@@ -1165,9 +1226,9 @@ Item {
           }
         }
 
-        // Opacity: drag to change how see-through the notch is; saved to shell.json on release.
+        // Opacity: drag to change how see-through the pill is; saved to shell.json on release.
         Row {
-          x: 18; y: 134; width: parent.width - 36; height: 20
+          x: 18; y: 174; width: parent.width - 36; height: 20
           spacing: 10
           opacity: view.card1 ? 1 : 0
           visible: opacity > 0
@@ -1204,7 +1265,7 @@ Item {
                 var f = Math.max(0, Math.min(1, mx / opTrack.width))
                 root.dragOpacity = opTrack.lo + f * (1 - opTrack.lo)
               }
-              onEntered: root.showTip("Notch opacity", opTrack)
+              onEntered: root.showTip("Pill opacity", opTrack)
               onExited: root.hideTip(opTrack)
               onPressed: function(m) { setFrom(m.x) }
               onPositionChanged: function(m) { if (pressed) setFrom(m.x) }

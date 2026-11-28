@@ -1,9 +1,10 @@
 # Island
 
-A Dynamic Island style notch for the Omarchy shell. It idles as a small pill
-showing the clock and expands on hover or click.
+A Dynamic Island style pill for the Omarchy shell. It floats just below the
+top edge, idles as a small capsule showing the clock, and expands on hover or
+click.
 
-![The Island notch expanded, showing the clock, date, status toggles](preview.png)
+![The Island pill expanded, showing the clock, date, status toggles](preview.png)
 
 ## Features
 
@@ -12,6 +13,10 @@ showing the clock and expands on hover or click.
   screen recording, reminders.
 - Mic and camera in-use indicators.
 - Takeovers for notifications, volume, brightness, workspace changes and Caps Lock.
+- Panel controls: the second card opens the bar's own Wi-Fi, Bluetooth, volume,
+  AI usage, power and display panels straight from the pill, so the top bar
+  does not have to be touched. A chip only appears when its widget is on the
+  bar, since the panel opens from that widget.
 - Optional world clocks and weather.
 
 ## Install
@@ -19,6 +24,10 @@ showing the clock and expands on hover or click.
 ```sh
 omarchy plugin add https://github.com/Fantomas175/omarchy-island-plugin --enable
 ```
+
+Updating an installed copy? The island declares `keepLoaded`, so it survives
+plugin rescans: run `omarchy restart shell` once after updating to load the
+new code.
 
 ## Remove
 
@@ -50,7 +59,7 @@ The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edi
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `opacity` | `0.7` | Notch background opacity, 0.3 to 1. Also adjustable with the Opacity slider on the notch's second card (hover the notch and swipe or click the page dots); the slider saves here. |
+| `opacity` | `0.7` | Pill background opacity, 0.3 to 1. Also adjustable with the Opacity slider on the pill's second card (hover the pill and swipe or click the page dots); the slider saves here. |
 | `weather` | `false` | Show the current temperature. Fetches `https://wttr.in/?format=%t` every 30 minutes; your IP is visible to that service. |
 | `clocks` | `[]` | Up to 3 world clocks. `tz` is an IANA timezone name. |
 
