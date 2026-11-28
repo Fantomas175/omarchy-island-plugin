@@ -8,6 +8,7 @@ import Quickshell.Services.Mpris
 import Quickshell.Services.Pipewire
 import qs.Commons
 import qs.Commons as Commons
+import "Lyrics.js" as Lyrics
 
 // A Dynamic Island for the top of the bar: a floating pill that hangs just
 // below the screen edge, idles as a clock and takes over for notifications,
@@ -110,9 +111,83 @@ Item {
   Timer {
     interval: 1000
     repeat: true
-    running: root.expanded && root.page === 0 && root.hasMedia
+    running: root.expanded && root.hasMedia && (root.page === 0 || root.page === 2)
     triggeredOnStart: true
     onTriggered: root.syncPosition()
+  }
+
+  // ---- Lyrics: live, time-synced lyrics on the third card. Off unless
+  //      "lyrics": true in this plugin's settings: each track is looked up on
+  //      https://lrclib.net once while it plays, with track metadata from the
+  //      player.
+  readonly property bool lyricsEnabled: !!(settings && settings.lyrics === true)
+  readonly property string lyricsUA: "omarchy-island-plugin/1.2 (+https://github.com/Fantomas175/omarchy-island-plugin)"
+  property var lyrics: null            // a Lyrics.build() shape for the current track
+  property int lyricsSerial: 0
+  readonly property int pageCount: lyricsEnabled ? 3 : 2
+  readonly property bool hasSyncedLines: !!lyrics && lyrics.lines.length > 0
+  readonly property bool hasPlainLines: !!lyrics && lyrics.plain !== ""
+  readonly property int lyricIndex: hasSyncedLines ? Lyrics.activeLine(lyrics.lines, pos + 0.25) : -1
+  onLyricsEnabledChanged: {
+    if (!lyricsEnabled && page === 2) page = 0
+    if (lyricsEnabled) lyricsDebounce.restart()
+  }
+  function fetchLyrics() {
+    if (!lyricsEnabled || !hasMedia || !player) return
+    var title = Lyrics.cleanTitle(player.trackTitle || "")
+    var artist = Lyrics.cleanArtist(player.trackArtist || "")
+    if (title === "" || artist === "") { lyrics = Lyrics.build(null, trackKey); return }
+    lyricsSerial++
+    lyricsGetProc.mySerial = lyricsSerial
+    lyricsGetProc.running = false
+    lyricsGetProc.command = ["curl", "-fsS", "--max-time", "10", "-A", root.lyricsUA,
+      "-H", "Accept: application/json",
+      "https://lrclib.net/api/get?artist_name=" + encodeURIComponent(artist)
+        + "&track_name=" + encodeURIComponent(title)
+        + (player.trackAlbum ? "&album_name=" + encodeURIComponent(String(player.trackAlbum)) : "")
+        + (player.length ? "&duration=" + Math.round(player.length) : "")]
+    lyricsGetProc.running = true
+  }
+  Timer { id: lyricsDebounce; interval: 800; onTriggered: root.fetchLyrics() }
+  function adoptLyrics(raw) {
+    lyrics = Lyrics.build(Lyrics.isRecord(raw) ? raw : null, trackKey)
+  }
+  // An exact /get match is the best answer; anything else widens to /search,
+  // where the closest candidate by artist and track length wins.
+  function handleGetLyrics(text) {
+    if (lyricsGetProc.mySerial !== lyricsSerial) return
+    var rec = null
+    try { rec = JSON.parse(text) } catch (e) { rec = null }
+    if (Lyrics.isRecord(rec)) { adoptLyrics(rec); return }
+    if (!hasMedia || !player) { lyrics = Lyrics.build(null, trackKey); return }
+    var title = Lyrics.cleanTitle(player.trackTitle || "")
+    var artist = Lyrics.cleanArtist(player.trackArtist || "")
+    lyricsSerial++
+    lyricsSearchProc.mySerial = lyricsSerial
+    lyricsSearchProc.running = false
+    lyricsSearchProc.command = ["curl", "-fsS", "--max-time", "10", "-A", root.lyricsUA,
+      "-H", "Accept: application/json",
+      "https://lrclib.net/api/search?artist_name=" + encodeURIComponent(artist)
+        + "&track_name=" + encodeURIComponent(title)]
+    lyricsSearchProc.running = true
+  }
+  function handleSearchLyrics(text) {
+    if (lyricsSearchProc.mySerial !== lyricsSerial) return
+    var list = null
+    try { list = JSON.parse(text) } catch (e) { list = null }
+    adoptLyrics(Array.isArray(list) ? Lyrics.pickCandidate(list,
+      player ? player.trackArtist || "" : "", player ? player.trackTitle || "" : "",
+      player ? player.length || 0 : 0) : null)
+  }
+  Process {
+    id: lyricsGetProc
+    property int mySerial: -1
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.handleGetLyrics(text) }
+  }
+  Process {
+    id: lyricsSearchProc
+    property int mySerial: -1
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.handleSearchLyrics(text) }
   }
 
   // ---- Takeover state. "" means idle; otherwise notif | volume | brightness | workspace | caps.
@@ -126,7 +201,7 @@ Item {
   property bool keepToast: false
   property bool hovered: false
   property bool peek: false
-  property int page: 0               // hover card: 0 = now playing + status, 1 = controls + launch + system
+  property int page: 0               // hover card: 0 = now playing + status, 1 = controls + launch + system, 2 = lyrics
   readonly property bool expanded: hovered || peek
 
   function showTakeover(kind, icon, title, body, value, ms) {
@@ -151,6 +226,7 @@ Item {
     if (trackKey !== "" && trackKey !== lastTrack && playing) { peek = true; peekTimer.restart() }
     lastTrack = trackKey
     syncPosition()
+    if (lyricsEnabled && trackKey !== "") { lyrics = null; lyricsDebounce.restart() }
   }
 
   // ---- Notifications: eavesdrop on the session bus. A notification with
@@ -466,7 +542,7 @@ Item {
     }
     function expand(on: string): string { root.hovered = on === "1"; return "ok" }
     function setOpacity(v: string): string { var f = parseFloat(v); if (isNaN(f)) return "invalid"; root.saveOpacity(Math.max(0.3, Math.min(1, f))); return "ok" }
-    function setPage(n: string): string { root.page = parseInt(n) === 1 ? 1 : 0; return "ok" }
+    function setPage(n: string): string { root.page = Math.max(0, Math.min(root.pageCount - 1, parseInt(n) || 0)); return "ok" }
     function scroll(dir: string): string { root.scrollVolume(dir === "up" ? 1 : -1); return "ok" }
     // `panel wifi` (or the raw widget id, omarchy.network) opens that bar panel.
     function panel(name: string): string {
@@ -483,6 +559,7 @@ Item {
         mic: root.micOn, cam: root.camOn, caps: root.capsState, page: root.page, pos: root.pos, len: root.len,
         cpu: root.cpuNow, mem: root.memNow, rx: root.rxRate, tx: root.txRate, hasAction: root.tHasAction,
         tip: root.tipText, tipPending: root.tipPending, tipCx: root.tipCx, clocks: root.clocks, takeover: root.takeover, expanded: root.expanded, w: root.targetW, h: root.targetH,
+        lyrics: root.lyricsEnabled, lyricIdx: root.lyricIndex, lyricLines: root.hasSyncedLines ? root.lyrics.lines.length : 0,
         controls: root.panelControls.map(function(c) { return c.id }) })
     }
   }
@@ -514,7 +591,7 @@ Item {
   readonly property var panelCatalog: [
     { id: "omarchy.network", glyph: "󰤨", label: "Wi-Fi" },
     { id: "omarchy.bluetooth", glyph: "󰂯", label: "Bluetooth" },
-    { id: "omarchy.audio", glyph: "", label: "Volume" },
+    { id: "omarchy.audio", glyph: "󰕾", label: "Volume" },
     { id: "omarchy.agents", glyph: "󱚣", label: "AI usage" },
     { id: "omarchy.power", glyph: "󰁹", label: "Power" },
     { id: "omarchy.monitor", glyph: "󰃠", label: "Display" }
@@ -578,7 +655,7 @@ Item {
     if (takeover === "notif") return 64
     if (takeover === "volume" || takeover === "brightness") return 48
     if (takeover === "workspace" || takeover === "caps") return 44
-    if (expanded) return page === 1 ? 210 : (hasMedia ? 188 : 140)
+    if (expanded) return page === 0 ? (hasMedia ? 188 : 140) : 210
     return compactH
   }
 
@@ -654,7 +731,8 @@ Item {
             pill.hAcc += dx
             if (Math.abs(pill.hAcc) >= 60) {
               // Qt reports a swipe to the right as a negative x delta.
-              root.page = pill.hAcc < 0 ? 1 : 0
+              root.page = pill.hAcc < 0 ? (root.page + 1) % root.pageCount
+                : (root.page + root.pageCount - 1) % root.pageCount
               pill.swiped = true
               pill.hAcc = 0
             }
@@ -676,7 +754,8 @@ Item {
         yAxis.enabled: false
         onTranslationChanged: {
           if (!active || pill.dragged || !root.expanded || Math.abs(translation.x) < 40) return
-          root.page = translation.x < 0 ? 1 : 0
+          root.page = translation.x < 0 ? (root.page + 1) % root.pageCount
+            : (root.page + root.pageCount - 1) % root.pageCount
           pill.dragged = true
         }
         onActiveChanged: if (!active) pill.dragged = false
@@ -699,6 +778,7 @@ Item {
         readonly property bool idle: root.takeover === "" && !root.expanded
         readonly property bool card0: root.takeover === "" && root.expanded && root.page === 0
         readonly property bool card1: root.takeover === "" && root.expanded && root.page === 1
+        readonly property bool card2: root.takeover === "" && root.expanded && root.page === 2
 
         // ---- Compact
         Row {
@@ -1282,6 +1362,81 @@ Item {
           }
         }
 
+        // ================= Hover card, page 2: lyrics =================
+
+        Item {
+          x: 0; y: 0; width: parent.width; height: parent.height
+          opacity: view.card2 ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
+
+          Text {
+            x: 18; y: 12; width: parent.width - 36
+            text: root.hasMedia ? (root.player.trackArtist !== "" ? root.player.trackArtist + " — " + root.player.trackTitle : root.player.trackTitle) : ""
+            textFormat: Text.PlainText; elide: Text.ElideRight
+            color: root.dim; font.family: Style.font.family; font.pixelSize: 11
+          }
+
+          // The whole stack of synced lines; the column slides so the line
+          // being sung sits in the middle. Click a line to seek to it.
+          Item {
+            id: lyricCard
+            x: 18; y: 30; width: parent.width - 36; height: parent.height - 56
+            clip: true
+            visible: root.hasSyncedLines
+            readonly property real lineH: 17
+            Column {
+              width: parent.width
+              spacing: 4
+              y: lyricCard.height / 2 - lyricCard.lineH / 2 - root.lyricIndex * (lyricCard.lineH + 4)
+              Behavior on y { NumberAnimation { duration: Style.duration(200); easing.type: Easing.OutCubic } }
+              Repeater {
+                model: root.hasSyncedLines ? root.lyrics.lines : []
+                delegate: Text {
+                  required property int index
+                  required property var modelData
+                  readonly property int dist: Math.abs(index - root.lyricIndex)
+                  width: parent ? parent.width : 0
+                  height: lyricCard.lineH
+                  verticalAlignment: Text.AlignVCenter
+                  text: modelData.text; textFormat: Text.PlainText
+                  elide: Text.ElideRight
+                  color: dist === 0 ? root.fg : root.dim
+                  opacity: dist === 0 ? 1 : Math.max(0.3, 0.85 - dist * 0.2)
+                  font.family: Style.font.family; font.pixelSize: dist === 0 ? 14 : 12; font.bold: dist === 0
+                  MouseArea {
+                    anchors.fill: parent
+                    onClicked: {
+                      var p = root.player
+                      if (p && p.canSeek && p.positionSupported) p.position = Math.max(0, modelData.time)
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // Plain lyrics when the track has no timestamps, then the
+          // placeholders for instrumental tracks, misses and idle.
+          Text {
+            x: 18; y: 30; width: parent.width - 36; height: parent.height - 56
+            visible: !root.hasSyncedLines && root.hasPlainLines
+            text: root.lyrics ? root.lyrics.plain : ""
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            color: root.fg; font.family: Style.font.family; font.pixelSize: 12
+          }
+          Text {
+            anchors.centerIn: parent
+            visible: !root.hasSyncedLines && !root.hasPlainLines
+            text: !root.hasMedia ? "Nothing playing"
+              : (root.lyrics && root.lyrics.instrumental ? "Instrumental"
+              : (root.lyrics ? "No lyrics found" : "Looking up lyrics…"))
+            textFormat: Text.PlainText
+            color: root.dim; font.family: Style.font.family; font.pixelSize: 13
+          }
+        }
+
         // Page dots, shared by both cards; click to switch.
         Row {
           anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 7 }
@@ -1290,7 +1445,7 @@ Item {
           visible: opacity > 0
           Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
           Repeater {
-            model: 2
+            model: root.pageCount
             delegate: Rectangle {
               required property int index
               width: root.page === index ? 14 : 5; height: 5; radius: 2.5
@@ -1299,7 +1454,7 @@ Item {
               MouseArea {
                 anchors.fill: parent; anchors.margins: -6
                 hoverEnabled: true
-                onEntered: root.showTip(index === 0 ? "Now playing" : "System info", parent)
+                onEntered: root.showTip(index === 0 ? "Now playing" : (index === 1 ? "System info" : "Lyrics"), parent)
                 onExited: root.hideTip(parent)
                 onClicked: root.page = index
               }

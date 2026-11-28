@@ -17,6 +17,7 @@ click.
   AI usage, power and display panels straight from the pill, so the top bar
   does not have to be touched. A chip only appears when its widget is on the
   bar, since the panel opens from that widget.
+- Optional live lyrics: a third card synced to the track (tap a line to seek).
 - Optional world clocks and weather.
 
 ## Install
@@ -50,6 +51,7 @@ The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edi
   "id": "maestro.island",
   "opacity": 0.7,
   "weather": false,
+  "lyrics": false,
   "clocks": [
     { "label": "NYC", "tz": "America/New_York" },
     { "label": "CAI", "tz": "Africa/Cairo" }
@@ -60,12 +62,15 @@ The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edi
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `opacity` | `0.7` | Pill background opacity, 0.3 to 1. Also adjustable with the Opacity slider on the pill's second card (hover the pill and swipe or click the page dots); the slider saves here. |
+| `lyrics` | `false` | Live lyrics on a third card, highlighted in time with the track; tap a line to seek. Looks each track up on `https://lrclib.net` once while it plays, using the player's track metadata. |
 | `weather` | `false` | Show the current temperature. Fetches `https://wttr.in/?format=%t` every 30 minutes; your IP is visible to that service. |
 | `clocks` | `[]` | Up to 3 world clocks. `tz` is an IANA timezone name. |
 
 ## Privacy and network
 
-No network access unless `weather` is `true`. The status script runs local
+No network access unless `weather` or `lyrics` is `true`. Weather hits
+`https://wttr.in`; lyrics lookups send the current track's metadata to
+`https://lrclib.net`, once per track. The status script runs local
 commands only (`pactl`, `fuser`, `omarchy ...`) to read mic, camera, recording,
 reminder and toggle state.
 
