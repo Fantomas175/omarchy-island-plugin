@@ -226,7 +226,7 @@ Item {
   property string lastTrack: ""
   readonly property string trackKey: hasMedia ? (player.trackTitle + "|" + player.trackArtist) : ""
   onTrackKeyChanged: {
-    if (trackKey !== "" && trackKey !== lastTrack && playing) { peek = true; peekTimer.restart() }
+    if (trackKey !== "" && trackKey !== lastTrack && playing) { peekPop(3000) }
     lastTrack = trackKey
     syncPosition()
     if (lyricsEnabled && trackKey !== "") { lyrics = null; lyricsDebounce.restart() }
@@ -581,7 +581,7 @@ Item {
         cpu: root.cpuNow, mem: root.memNow, rx: root.rxRate, tx: root.txRate, hasAction: root.tHasAction,
         tip: root.tipText, tipPending: root.tipPending, tipCx: root.tipCx, clocks: root.clocks, takeover: root.takeover, expanded: root.expanded, w: root.targetW, h: root.targetH,
         lyrics: root.lyricsEnabled, lyricIdx: root.lyricIndex, lyricLines: root.hasSyncedLines ? root.lyrics.lines.length : 0,
-        wifi: root.wifiLabel, bt: root.btLabel, bright: Math.round(Math.max(0, root.brightVal) * 100), tucked: root.tucked,
+        wifi: root.wifiLabel, bt: root.btLabel, bright: Math.round(Math.max(0, root.brightVal) * 100), tucked: root.tucked, home: root.desktopEmpty, peek: root.peek,
         controls: root.panelControls.map(function(c) { return c.id }) })
     }
   }
@@ -719,14 +719,52 @@ Item {
   readonly property real compactH: 32
   readonly property real topGap: 4   // gap between the screen edge and the pill
 
-  // ---- Auto-hide: with nothing to show, the pill tucks itself up into the
-  //      top edge with a few pixels showing, so it stops covering app
-  //      content. Hovering the sliver -- or any takeover -- slides it back
-  //      down. Set "autoHide": false in this plugin's settings to keep it
-  //      always out.
+  // ---- Auto-hide: the pill tucks itself up into the top edge with a few
+  //      pixels showing whenever there is nothing to say and something on
+  //      screen to cover. It slides back down for a hover on the sliver, any
+  //      takeover, an empty desktop (the home page has no windows to cover),
+  //      a new screenshot, media starting or a track change. Set "autoHide":
+  //      false in this plugin's settings to keep it always out.
   readonly property bool autoHide: !(settings && settings.autoHide === false)
   readonly property real tuckedPeek: 3
-  readonly property bool tucked: autoHide && takeover === "" && !expanded
+  readonly property bool desktopEmpty: {
+    var ws = Hyprland.focusedWorkspace
+    return !(ws && ws.toplevels && ws.toplevels.values.length > 0)
+  }
+  readonly property bool tucked: autoHide && !desktopEmpty && takeover === "" && !expanded
+
+  // Pop out for a moment, then tuck again. A track change, media starting
+  // and a fresh screenshot all land here.
+  function peekPop(ms) {
+    peek = true
+    peekTimer.interval = Math.max(1000, ms || 3000)
+    peekTimer.restart()
+  }
+  onPlayingChanged: if (playing && hasMedia) peekPop(3000)
+
+  // New screenshot: omasnap saves into the screenshots dir; a light poll of
+  // the newest file notices, and the pill pops for four seconds so the
+  // capture is acknowledged before tucking away.
+  readonly property string screenshotDir: {
+    var env = Quickshell.env("OMARCHY_SCREENSHOT_DIR")
+    return env !== undefined && env !== null && String(env) !== ""
+      ? String(env) : Quickshell.env("HOME") + "/Pictures/Screenshots"
+  }
+  property string lastShot: ""
+  Process {
+    id: shotProc
+    command: ["sh", "-c", "ls -t1 \"$1\" 2>/dev/null | head -1", "sh", root.screenshotDir]
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.noteShot(text.trim()) }
+  }
+  function noteShot(name) {
+    if (name === "") { lastShot = ""; return }
+    var first = lastShot === ""
+    var changed = name !== lastShot
+    lastShot = name
+    if (first || !changed) return
+    peekPop(4000)
+  }
+  Timer { interval: 3000; running: true; repeat: true; triggeredOnStart: true; onTriggered: if (!shotProc.running) shotProc.running = true }
 
   readonly property real targetW: {
     if (takeover === "notif") return tHasAction ? 440 : 380
