@@ -13,11 +13,13 @@ click.
   screen recording, reminders.
 - Mic and camera in-use indicators.
 - Takeovers for notifications, volume, brightness, workspace changes and Caps Lock.
-- Panel controls: the second card opens the bar's own Wi-Fi, Bluetooth, volume,
-  AI usage, power and display panels straight from the pill, so the top bar
-  does not have to be touched. A chip only appears when its widget is on the
-  bar, since the panel opens from that widget.
-- Optional live lyrics: a third card synced to the track (tap a line to seek).
+- Native controls: the second card holds working Wi-Fi and Bluetooth toggles
+  (with the current connection or device name), a volume slider and a
+  brightness slider, running on the same services the bar's panels use. The
+  chevron on each row opens that widget's full panel for the deeper flows
+  (network list, pairing, the per-app mixer); AI usage and power stay as
+  chips. The brightness row appears only when the machine has a backlight.
+- Optional live lyrics: a fourth card synced to the track (tap a line to seek).
 - Optional world clocks and weather.
 
 ## Install

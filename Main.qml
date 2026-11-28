@@ -4,10 +4,13 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import Quickshell.Hyprland
+import Quickshell.Bluetooth
+import Quickshell.Networking
 import Quickshell.Services.Mpris
 import Quickshell.Services.Pipewire
 import qs.Commons
 import qs.Commons as Commons
+import qs.Ui as Ui
 import "Lyrics.js" as Lyrics
 
 // A Dynamic Island for the top of the bar: a floating pill that hangs just
@@ -111,7 +114,7 @@ Item {
   Timer {
     interval: 1000
     repeat: true
-    running: root.expanded && root.hasMedia && (root.page === 0 || root.page === 2)
+    running: root.expanded && root.hasMedia && (root.page === 0 || root.page === 3)
     triggeredOnStart: true
     onTriggered: root.syncPosition()
   }
@@ -124,12 +127,12 @@ Item {
   readonly property string lyricsUA: "omarchy-island-plugin/1.2 (+https://github.com/Fantomas175/omarchy-island-plugin)"
   property var lyrics: null            // a Lyrics.build() shape for the current track
   property int lyricsSerial: 0
-  readonly property int pageCount: lyricsEnabled ? 3 : 2
+  readonly property int pageCount: lyricsEnabled ? 4 : 3
   readonly property bool hasSyncedLines: !!lyrics && lyrics.lines.length > 0
   readonly property bool hasPlainLines: !!lyrics && lyrics.plain !== ""
   readonly property int lyricIndex: hasSyncedLines ? Lyrics.activeLine(lyrics.lines, pos + 0.25) : -1
   onLyricsEnabledChanged: {
-    if (!lyricsEnabled && page === 2) page = 0
+    if (page > pageCount - 1) page = 0
     if (lyricsEnabled) lyricsDebounce.restart()
   }
   function fetchLyrics() {
@@ -201,7 +204,7 @@ Item {
   property bool keepToast: false
   property bool hovered: false
   property bool peek: false
-  property int page: 0               // hover card: 0 = now playing + status, 1 = controls + launch + system, 2 = lyrics
+  property int page: 0               // hover card: 0 = now playing, 1 = controls, 2 = launch + system, 3 = lyrics
   readonly property bool expanded: hovered || peek
 
   function showTakeover(kind, icon, title, body, value, ms) {
@@ -305,25 +308,40 @@ Item {
       muted ? "Muted" : Math.round(v * 100) + "%", "", Math.min(1, v), 1400)
   }
 
-  // ---- Brightness
+  // ---- Brightness: discover the backlight device (intel_backlight,
+  //      amdgpu_bl1, ...) rather than assuming one; the row hides when the
+  //      machine has no backlight at all.
+  property string backlightPath: ""
   property real brightMax: 1
   property real lastBright: -1
+  property real brightVal: 0        // 0..1 as the hardware reports it
+  Process {
+    running: true
+    command: ["sh", "-c", "ls -d /sys/class/backlight/* 2>/dev/null | head -1"]
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.backlightPath = text.trim() }
+  }
+  readonly property bool brightnessAvailable: backlightPath !== ""
   FileView {
-    path: "/sys/class/backlight/intel_backlight/max_brightness"
-    onLoaded: root.brightMax = Math.max(1, parseInt(text()))
+    path: root.backlightPath === "" ? "" : root.backlightPath + "/max_brightness"
+    onLoaded: {
+      root.brightMax = Math.max(1, parseInt(text()))
+      // The brightness read may have landed while max was still at its default.
+      if (root.backlightPath !== "") brightFile.reload()
+    }
   }
   FileView {
-    path: "/sys/class/backlight/intel_backlight/brightness"
+    id: brightFile
+    path: root.backlightPath === "" ? "" : root.backlightPath + "/brightness"
     watchChanges: true
     onFileChanged: reload()
     onLoaded: {
       var b = parseInt(text())
+      root.brightVal = Math.min(1, Math.max(0, b / root.brightMax))
       var first = root.lastBright < 0
       var changed = b !== root.lastBright
       root.lastBright = b
       if (first || !changed) return
-      var f = Math.min(1, b / root.brightMax)
-      root.showTakeover("brightness", "󰃠", Math.round(f * 100) + "%", "", f, 1400)
+      root.showTakeover("brightness", "󰃠", Math.round(root.brightVal * 100) + "%", "", root.brightVal, 1400)
     }
   }
 
@@ -466,6 +484,9 @@ Item {
   onHoveredChanged: {
     if (hovered) { refreshStatus(); if (!sudoProc.running) sudoProc.running = true }
     else page = 0
+    // Quickshell fills the network list only while something asks for scans,
+    // so the island runs the scanner while it is on screen.
+    if (wifiDevice) wifiDevice.scannerEnabled = hovered
   }
 
   // ---- System glance: only sampled while page 1 is on screen.
@@ -560,6 +581,7 @@ Item {
         cpu: root.cpuNow, mem: root.memNow, rx: root.rxRate, tx: root.txRate, hasAction: root.tHasAction,
         tip: root.tipText, tipPending: root.tipPending, tipCx: root.tipCx, clocks: root.clocks, takeover: root.takeover, expanded: root.expanded, w: root.targetW, h: root.targetH,
         lyrics: root.lyricsEnabled, lyricIdx: root.lyricIndex, lyricLines: root.hasSyncedLines ? root.lyrics.lines.length : 0,
+        wifi: root.wifiLabel, bt: root.btLabel, bright: Math.round(Math.max(0, root.brightVal) * 100),
         controls: root.panelControls.map(function(c) { return c.id }) })
     }
   }
@@ -567,16 +589,24 @@ Item {
   function scrollVolume(dir) {
     Quickshell.execDetached(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "2%" + (dir > 0 ? "+" : "-")])
   }
+  function toggleMute() {
+    if (sink && sink.audio) sink.audio.muted = !sink.audio.muted
+    else Quickshell.execDetached(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+  }
+  function volGlyph() {
+    var v = muted ? 0 : vol
+    return muted || vol < 0 ? "󰝟" : (v < 0.34 ? "󰕿" : (v < 0.67 ? "󰖀" : "󰕾"))
+  }
   function launch(cmd) {
     hovered = false
     // Wait for the card to fold away so it is not in the screenshot.
     Quickshell.execDetached(["sh", "-c", "sleep 0.4; exec \"$@\"", "sh"].concat(cmd))
   }
 
-  // ---- Panel controls: chips that open the bar's own panels (Wi-Fi,
+  // ---- Panel controls: chevrons that open the bar's own panels (Wi-Fi,
   //      Bluetooth, volume, AI usage, power, display) so the top bar does not
-  //      have to be touched at all. A chip is offered only when its widget is
-  //      actually on the bar: the panel opens from that widget's slot, so
+  //      have to be touched at all. A chevron is offered only when its widget
+  //      is actually on the bar: the panel opens from that widget's slot, so
   //      summoning a panel whose widget is not placed finds nothing.
   property var barWidgetIds: ({})
   function hasBarEntry(id) {
@@ -597,12 +627,58 @@ Item {
     { id: "omarchy.monitor", glyph: "󰃠", label: "Display" }
   ]
   readonly property var panelControls: panelCatalog.filter(function(c) { return hasBarEntry(c.id) })
+  // The controls card has native rows for the first four; the rest stay chips.
+  readonly property var footerPanels: panelCatalog.filter(function(c) {
+    return c.id !== "omarchy.network" && c.id !== "omarchy.bluetooth"
+      && c.id !== "omarchy.audio" && c.id !== "omarchy.monitor" && hasBarEntry(c.id)
+  })
   function openPanel(id) {
     hovered = false
     // The shell summons the widget's panel over IPC; it answers "unknown"
     // into its own log when the widget is gone, so a stale chip is harmless.
     Quickshell.execDetached(["omarchy-shell", "shell", "summon", id])
   }
+
+  // ---- Native controls: the same services the bar's own panels use, wired
+  //      into rows on the controls card. Toggles and sliders act right on the
+  //      service objects; the chevron on each row opens the full panel for the
+  //      deeper flows (network lists, pairing, the per-app mixer).
+  readonly property var netDevices: Networking.devices ? Networking.devices.values : []
+  function findNetDevice(type) {
+    var fallback = null
+    for (var i = 0; i < netDevices.length; i++) {
+      var d = netDevices[i]
+      if (!d || d.type !== type) continue
+      if (d.connected) return d
+      if (!fallback) fallback = d
+    }
+    return fallback
+  }
+  readonly property var wifiDevice: findNetDevice(DeviceType.Wifi)
+  readonly property var connectedWifi: {
+    var nets = wifiDevice && wifiDevice.networks ? wifiDevice.networks.values : []
+    for (var i = 0; i < nets.length; i++)
+      if (nets[i] && nets[i].connected) return nets[i]
+    return null
+  }
+  readonly property bool wifiTogglable: Networking.backend === NetworkBackendType.NetworkManager
+  readonly property string wifiLabel: !wifiTogglable ? "Network unavailable"
+    : !Networking.wifiEnabled ? "Wi-Fi off"
+    : (connectedWifi && connectedWifi.name) ? String(connectedWifi.name)
+    : (wifiDevice && wifiDevice.connected) ? "Connected"
+    : "Not connected"
+
+  readonly property var btAdapter: Bluetooth.defaultAdapter
+  readonly property var btDevices: Bluetooth.devices ? Bluetooth.devices.values : []
+  readonly property string btConnectedName: {
+    for (var i = 0; i < btDevices.length; i++)
+      if (btDevices[i] && btDevices[i].connected) return String(btDevices[i].name || "Connected")
+    return ""
+  }
+  readonly property string btLabel: !btAdapter ? "No adapter"
+    : !btAdapter.enabled ? "Bluetooth off"
+    : btConnectedName !== "" ? btConnectedName
+    : "Not connected"
 
   // ---- Tooltips: hover an item and its name appears under the pill.
   property string tipText: ""
@@ -655,7 +731,7 @@ Item {
     if (takeover === "notif") return 64
     if (takeover === "volume" || takeover === "brightness") return 48
     if (takeover === "workspace" || takeover === "caps") return 44
-    if (expanded) return page === 0 ? (hasMedia ? 188 : 140) : 210
+    if (expanded) return page === 0 ? (hasMedia ? 188 : 140) : (page === 2 ? 184 : 210)
     return compactH
   }
 
@@ -779,6 +855,7 @@ Item {
         readonly property bool card0: root.takeover === "" && root.expanded && root.page === 0
         readonly property bool card1: root.takeover === "" && root.expanded && root.page === 1
         readonly property bool card2: root.takeover === "" && root.expanded && root.page === 2
+        readonly property bool card3: root.takeover === "" && root.expanded && root.page === 3
 
         // ---- Compact
         Row {
@@ -1142,47 +1219,246 @@ Item {
           }
         }
 
-        // ================= Hover card, page 1: panel controls + quick launch + system =================
+        // ================= Hover card, page 1: controls =================
 
-        // Panel controls: tap to open the bar's own panel for that widget.
-        Row {
-          x: 0; y: 16; width: parent.width
-          spacing: 14
-          leftPadding: (parent.width - (root.panelControls.length * 40 + Math.max(0, root.panelControls.length - 1) * 14)) / 2
+        // Native rows on the same services the bar's own panels use: the
+        // switch or slider acts right here, and the chevron opens that
+        // widget's full panel for the deeper flows (network list, pairing,
+        // the per-app mixer). Panels without a native row stay as chips.
+        Column {
+          x: 16; y: 14; width: parent.width - 32
+          spacing: 6
           opacity: view.card1 ? 1 : 0
           visible: opacity > 0
           Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
-          Repeater {
-            model: root.panelControls
-            delegate: Rectangle {
-              required property var modelData
-              width: 40; height: 40; radius: 20
-              color: pca.pressed ? root.accent : root.chip
-              scale: pca.pressed ? 0.92 : 1
-              Behavior on scale { NumberAnimation { duration: Style.duration(90) } }
+
+          // Wi-Fi
+          Item {
+            width: parent.width; height: 30
+            Text {
+              x: 0; width: 22
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.connectedWifi ? "󰤨" : "󰤮"; textFormat: Text.PlainText
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 15
+            }
+            Text {
+              x: 26; width: 118
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.wifiLabel; textFormat: Text.PlainText
+              elide: Text.ElideRight
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 12
+            }
+            Ui.ToggleSwitch {
+              anchors { right: parent.right; rightMargin: 30; verticalCenter: parent.verticalCenter }
+              visible: root.wifiTogglable
+              checked: root.wifiTogglable && Networking.wifiEnabled
+              onToggled: Networking.wifiEnabled = !Networking.wifiEnabled
+              foreground: root.fg; accent: root.accent
+              trackHeight: 20
+            }
+            Rectangle {
+              width: 24; height: 24; radius: 12
+              anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+              visible: root.hasBarEntry("omarchy.network")
+              color: wfa.pressed ? root.accent : root.chip
               Text {
                 anchors.centerIn: parent
-                text: modelData.glyph; textFormat: Text.PlainText
-                color: pca.pressed ? "#000000" : root.fg
-                font.family: Style.font.family; font.pixelSize: 18
+                text: "󰅂"; textFormat: Text.PlainText
+                color: wfa.pressed ? "#000000" : root.fg
+                font.family: Style.font.family; font.pixelSize: 13
               }
               MouseArea {
-                id: pca
+                id: wfa
                 anchors.fill: parent
                 hoverEnabled: true
-                onEntered: root.showTip(modelData.label, parent)
+                onEntered: root.showTip("Open Wi-Fi panel", parent)
                 onExited: root.hideTip(parent)
-                onClicked: root.openPanel(modelData.id)
+                onClicked: root.openPanel("omarchy.network")
+              }
+            }
+          }
+
+          // Bluetooth
+          Item {
+            width: parent.width; height: 30
+            Text {
+              x: 0; width: 22
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.btAdapter && root.btAdapter.enabled ? (root.btConnectedName !== "" ? "󰂱" : "󰂯") : "󰂲"
+              textFormat: Text.PlainText
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 15
+            }
+            Text {
+              x: 26; width: 118
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.btLabel; textFormat: Text.PlainText
+              elide: Text.ElideRight
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 12
+            }
+            Ui.ToggleSwitch {
+              anchors { right: parent.right; rightMargin: 30; verticalCenter: parent.verticalCenter }
+              visible: root.btAdapter !== null
+              checked: root.btAdapter !== null && root.btAdapter.enabled
+              onToggled: if (root.btAdapter) root.btAdapter.enabled = !root.btAdapter.enabled
+              foreground: root.fg; accent: root.accent
+              trackHeight: 20
+            }
+            Rectangle {
+              width: 24; height: 24; radius: 12
+              anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+              visible: root.hasBarEntry("omarchy.bluetooth")
+              color: bfa.pressed ? root.accent : root.chip
+              Text {
+                anchors.centerIn: parent
+                text: "󰅂"; textFormat: Text.PlainText
+                color: bfa.pressed ? "#000000" : root.fg
+                font.family: Style.font.family; font.pixelSize: 13
+              }
+              MouseArea {
+                id: bfa
+                anchors.fill: parent
+                hoverEnabled: true
+                onEntered: root.showTip("Open Bluetooth panel", parent)
+                onExited: root.hideTip(parent)
+                onClicked: root.openPanel("omarchy.bluetooth")
+              }
+            }
+          }
+
+          // Volume: drag to set, click the glyph or right-click the track to mute
+          Item {
+            width: parent.width; height: 30
+            Text {
+              x: 0; width: 22
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.volGlyph(); textFormat: Text.PlainText
+              color: root.muted ? root.dim : root.fg
+              font.family: Style.font.family; font.pixelSize: 15
+              MouseArea { anchors.fill: parent; onClicked: root.toggleMute() }
+            }
+            Ui.PanelSlider {
+              x: 152; width: parent.width - 220
+              anchors.verticalCenter: parent.verticalCenter
+              value: Math.max(0, root.vol)
+              fillColor: root.fg; knobColor: root.fg; trackColor: root.chip
+              onMoved: function(v) { if (root.sink && root.sink.audio) root.sink.audio.volume = v }
+              onRightClicked: root.toggleMute()
+            }
+            Text {
+              width: 40; horizontalAlignment: Text.AlignRight
+              anchors { right: parent.right; rightMargin: 30; verticalCenter: parent.verticalCenter }
+              text: root.muted ? "Muted" : Math.round(Math.max(0, root.vol) * 100) + "%"
+              textFormat: Text.PlainText
+              color: root.muted ? root.dim : root.fg
+              font.family: Style.font.family; font.pixelSize: 12
+            }
+            Rectangle {
+              width: 24; height: 24; radius: 12
+              anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+              visible: root.hasBarEntry("omarchy.audio")
+              color: vfa.pressed ? root.accent : root.chip
+              Text {
+                anchors.centerIn: parent
+                text: "󰅂"; textFormat: Text.PlainText
+                color: vfa.pressed ? "#000000" : root.fg
+                font.family: Style.font.family; font.pixelSize: 13
+              }
+              MouseArea {
+                id: vfa
+                anchors.fill: parent
+                hoverEnabled: true
+                onEntered: root.showTip("Open audio panel", parent)
+                onExited: root.hideTip(parent)
+                onClicked: root.openPanel("omarchy.audio")
+              }
+            }
+          }
+
+          // Brightness: written on release, since the CLI races the driver
+          Item {
+            visible: root.brightnessAvailable
+            width: parent.width; height: visible ? 30 : 0
+            Text {
+              x: 0; width: 22
+              anchors.verticalCenter: parent.verticalCenter
+              text: "󰃠"; textFormat: Text.PlainText
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 15
+            }
+            Ui.PanelSlider {
+              x: 152; width: parent.width - 220
+              anchors.verticalCenter: parent.verticalCenter
+              value: Math.max(0, root.brightVal)
+              step: 0.01
+              fillColor: root.fg; knobColor: root.fg; trackColor: root.chip
+              onReleased: function(v) {
+                Quickshell.execDetached(["omarchy-brightness-display", "--no-osd", Math.round(v * 100) + "%"])
+              }
+            }
+            Text {
+              width: 40; horizontalAlignment: Text.AlignRight
+              anchors { right: parent.right; rightMargin: 30; verticalCenter: parent.verticalCenter }
+              text: Math.round(Math.max(0, root.brightVal) * 100) + "%"
+              textFormat: Text.PlainText
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 12
+            }
+            Rectangle {
+              width: 24; height: 24; radius: 12
+              anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+              visible: root.hasBarEntry("omarchy.monitor")
+              color: mfa.pressed ? root.accent : root.chip
+              Text {
+                anchors.centerIn: parent
+                text: "󰅂"; textFormat: Text.PlainText
+                color: mfa.pressed ? "#000000" : root.fg
+                font.family: Style.font.family; font.pixelSize: 13
+              }
+              MouseArea {
+                id: mfa
+                anchors.fill: parent
+                hoverEnabled: true
+                onEntered: root.showTip("Open display panel", parent)
+                onExited: root.hideTip(parent)
+                onClicked: root.openPanel("omarchy.monitor")
+              }
+            }
+          }
+
+          // Panels without a native row stay as chips
+          Row {
+            spacing: 8
+            visible: root.footerPanels.length > 0
+            Repeater {
+              model: root.footerPanels
+              delegate: Rectangle {
+                required property var modelData
+                width: 26; height: 26; radius: 13
+                color: ppa.pressed ? root.accent : root.chip
+                Text {
+                  anchors.centerIn: parent
+                  text: modelData.glyph; textFormat: Text.PlainText
+                  color: ppa.pressed ? "#000000" : root.fg
+                  font.family: Style.font.family; font.pixelSize: 14
+                }
+                MouseArea {
+                  id: ppa
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  onEntered: root.showTip(modelData.label + " panel", parent)
+                  onExited: root.hideTip(parent)
+                  onClicked: root.openPanel(modelData.id)
+                }
               }
             }
           }
         }
 
+        // ================= Hover card, page 2: quick launch + system glance =================
+
         Row {
-          x: 0; y: 64; width: parent.width
+          x: 0; y: 16; width: parent.width
           spacing: 14
           leftPadding: (parent.width - (6 * 40 + 5 * 14)) / 2
-          opacity: view.card1 ? 1 : 0
+          opacity: view.card2 ? 1 : 0
           visible: opacity > 0
           Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
           Repeater {
@@ -1220,9 +1496,9 @@ Item {
 
         // System glance: CPU sparkline, memory bar, network rates.
         Row {
-          x: 18; y: 112; width: parent.width - 36; height: 52
+          x: 18; y: 72; width: parent.width - 36; height: 52
           spacing: 14
-          opacity: view.card1 ? 1 : 0
+          opacity: view.card2 ? 1 : 0
           visible: opacity > 0
           Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
 
@@ -1308,9 +1584,9 @@ Item {
 
         // Opacity: drag to change how see-through the pill is; saved to shell.json on release.
         Row {
-          x: 18; y: 174; width: parent.width - 36; height: 20
+          x: 18; y: 134; width: parent.width - 36; height: 20
           spacing: 10
-          opacity: view.card1 ? 1 : 0
+          opacity: view.card2 ? 1 : 0
           visible: opacity > 0
           Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
           Text {
@@ -1366,7 +1642,7 @@ Item {
 
         Item {
           x: 0; y: 0; width: parent.width; height: parent.height
-          opacity: view.card2 ? 1 : 0
+          opacity: view.card3 ? 1 : 0
           visible: opacity > 0
           Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
 
@@ -1454,7 +1730,7 @@ Item {
               MouseArea {
                 anchors.fill: parent; anchors.margins: -6
                 hoverEnabled: true
-                onEntered: root.showTip(index === 0 ? "Now playing" : (index === 1 ? "System info" : "Lyrics"), parent)
+                onEntered: root.showTip(["Now playing", "Controls", "System info", "Lyrics"][index] || "", parent)
                 onExited: root.hideTip(parent)
                 onClicked: root.page = index
               }

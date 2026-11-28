@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "maestro.island",
   "name": "Island",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "Ezz El Dine Ayman",
-  "description": "Dynamic Island style pill: clock that expands into media controls, status toggles, notifications, volume/brightness takeovers, the bar's panel controls and live lyrics.",
+  "description": "Dynamic Island style pill: clock that expands into media controls, native Wi-Fi/Bluetooth/volume/brightness controls, notifications, takeovers, panel shortcuts and live lyrics.",
   "kinds": [
     "service"
   ],
