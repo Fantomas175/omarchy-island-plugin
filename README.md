@@ -1,4 +1,4 @@
-# Island
+# Island (maintained fork)
 
 A Dynamic Island style pill for the Omarchy shell. It floats just below the
 top edge, idles as a small capsule showing the clock, and expands on hover or
@@ -8,31 +8,51 @@ a fresh screenshot, media and a hovering cursor.
 
 ![The Island pill expanded, showing the clock, date, status toggles](preview.png)
 
-## Features
+> **A maintained fork.** Island was created by **Ezz El Dine Ayman
+> ([@Fantomas175](https://github.com/Fantomas175))** — all credit for the
+> original plugin and its design is theirs. This fork carries the project
+> forward with fixes and new features while the original repository was not
+> accepting changes; see
+> [the upstream repo](https://github.com/Fantomas175/omarchy-island-plugin)
+> for the original. The live-lyrics page additionally borrows LRC parsing and
+> candidate-scoring logic from the
+> [crmne.lyrics](https://github.com/crmne/lyrics) plugin (MIT, © Carmine
+> Paolino). Both are MIT-licensed; this fork stays MIT.
 
-- Media controls (MPRIS) with seek bar and track info.
-- Status toggles: do not disturb, night light, stay awake, passwordless sudo,
-  screen recording, reminders.
-- Mic and camera in-use indicators.
-- Takeovers for notifications, volume, brightness, workspace changes and Caps Lock.
-- Native controls: the second card holds working Wi-Fi and Bluetooth toggles
-  (with the current connection or device name), a volume slider and a
-  brightness slider, running on the same services the bar's panels use. The
-  chevron on each row opens that widget's full panel for the deeper flows
-  (network list, pairing, the per-app mixer); AI usage and power stay as
-  chips. The brightness row appears only when the machine has a backlight.
-- Optional live lyrics: a fourth card synced to the track (tap a line to seek).
-- Optional world clocks and weather.
+## What this fork changes
+
+- The notch became a floating pill with panel controls: native Wi-Fi,
+  Bluetooth, volume and brightness rows, plus chevrons that open the bar's
+  own panels without touching the bar.
+- Auto-hide: the pill tucks into the top edge when idle and comes back for
+  takeovers, the empty desktop, screenshots, media and hover.
+- Live lyrics: a fourth card synced to the track, looked up on LRCLIB.
+- Two-finger horizontal swipes and horizontal wheel scroll turn pages.
+- The pill no longer tucks away while you are using it: panels opened from
+  the controls card hold it down, the hover zone extends past the bottom
+  edge of the card, and losing the hover gets a 700ms grace before the tuck
+  (page switches shrink the card under a parked cursor; the old 250ms folded
+  it before the cursor could follow).
 
 ## Install
 
 ```sh
-omarchy plugin add https://github.com/Fantomas175/omarchy-island-plugin --enable
+omarchy plugin add https://github.com/KushalMeghani1644/omarchy-island-plugin --enable
 ```
 
 Updating an installed copy? The island declares `keepLoaded`, so it survives
 plugin rescans: run `omarchy restart shell` once after updating to load the
 new code.
+
+Coming from the original plugin? It installs under the same id
+(`maestro.island`), so the fork replaces an existing install and keeps your
+settings. Point an installed copy at this fork by editing its remote:
+
+```sh
+cd ~/.config/omarchy/plugins/maestro.island
+git remote set-url origin https://github.com/KushalMeghani1644/omarchy-island-plugin.git
+omarchy plugin update maestro.island
+```
 
 ## Remove
 
@@ -66,7 +86,7 @@ The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edi
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `opacity` | `0.7` | Pill background opacity, 0.3 to 1. Also adjustable with the Opacity slider on the pill's second card (hover the pill and swipe or click the page dots); the slider saves here. |
-| `autoHide` | `true` | Tuck the pill up into the top edge when idle, leaving a 3px sliver, so it does not cover app content. It comes back on its own for a hover on the sliver, any takeover, an empty desktop (the home page has no windows to cover), a new screenshot in `~/Pictures/Screenshots` (or `OMARCHY_SCREENSHOT_DIR`), media starting and track changes. Set to `false` to keep the pill always visible. |
+| `autoHide` | `true` | Tuck the pill up into the top edge when idle, leaving a 3px sliver, so it does not cover app content. It comes back on its own for a hover on the sliver, any takeover, an empty desktop (the home page has no windows to cover), a new screenshot in `~/Pictures/Screenshots` (or `OMARCHY_SCREENSHOT_DIR`), media starting and track changes. It stays down while you are using it: a panel opened from the controls card holds it open, and a lost hover gets a 700ms grace before the tuck. Set to `false` to keep the pill always visible. |
 | `lyrics` | `false` | Live lyrics on a third card, highlighted in time with the track; tap a line to seek. Looks each track up on `https://lrclib.net` once while it plays, using the player's track metadata. |
 | `weather` | `false` | Show the current temperature. Fetches `https://wttr.in/?format=%t` every 30 minutes; your IP is visible to that service. |
 | `clocks` | `[]` | Up to 3 world clocks. `tz` is an IANA timezone name. |
@@ -85,3 +105,8 @@ reminder and toggle state.
 omarchy plugin validate .
 /usr/lib/qt6/bin/qmllint -I /usr/share/omarchy/shell Main.qml
 ```
+
+## License
+
+MIT — © 2026 Ezz El Dine Ayman (original plugin), with fork changes by
+[@KushalMeghani1644](https://github.com/KushalMeghani1644). See [LICENSE](LICENSE).
