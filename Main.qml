@@ -220,7 +220,12 @@ Item {
   }
   Timer { id: takeTimer; onTriggered: root.endTakeover() }
   Timer { id: peekTimer; interval: 3000; onTriggered: root.peek = false }
-  Timer { id: leaveTimer; interval: 250; onTriggered: root.hovered = false }
+  // Losing the hover while the pill is down gets a longer grace before the
+  // tuck: page switches shrink the card under a cursor parked near its
+  // bottom edge, and reaching the lower buttons drifts past it, and both
+  // used to tuck the pill mid-use. A deliberate leave still folds it, just
+  // a beat later.
+  Timer { id: leaveTimer; interval: root.expanded ? 700 : 250; onTriggered: root.hovered = false }
 
   // Pop open for a moment when the track changes.
   property string lastTrack: ""
@@ -728,11 +733,22 @@ Item {
   //      false in this plugin's settings to keep it always out.
   readonly property bool autoHide: !(settings && settings.autoHide === false)
   readonly property real tuckedPeek: 3
+  // Forgiving ground below the pill while it is down, in pixels.
+  readonly property real hoverMargin: 24
   readonly property bool desktopEmpty: {
     var ws = Hyprland.focusedWorkspace
     return !(ws && ws.toplevels && ws.toplevels.values.length > 0)
   }
-  readonly property bool tucked: autoHide && !desktopEmpty && takeover === "" && !expanded
+  // A panel opened from the controls card (Wi-Fi, Bluetooth, volume, ...)
+  // keeps the pill down while it is open: the cursor moves into that panel,
+  // and the pill used to tuck away in the middle of using it.
+  readonly property bool panelOpen: {
+    if (!shell || typeof shell.isPluginOpen !== "function") return false
+    for (var i = 0; i < panelCatalog.length; i++)
+      if (shell.isPluginOpen(panelCatalog[i].id)) return true
+    return false
+  }
+  readonly property bool tucked: autoHide && !desktopEmpty && takeover === "" && !expanded && !panelOpen
 
   // Pop out for a moment, then tuck again. A track change, media starting
   // and a fresh screenshot all land here.
@@ -805,7 +821,11 @@ Item {
       x: pill.x
       y: 0
       width: pill.width
-      height: pill.y + pill.height
+      // While the pill is down, the zone reaches a little past its bottom
+      // edge: the buttons ride that edge and a few pixels of drift used to
+      // count as a leave and drop the hover mid-click. Tucked, only the
+      // sliver takes input, as before.
+      height: pill.y + pill.height + (root.expanded ? root.hoverMargin : 0)
 
       HoverHandler {
         onHoveredChanged: {
