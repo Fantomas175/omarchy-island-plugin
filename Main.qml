@@ -208,6 +208,11 @@ Item {
   readonly property bool expanded: hovered || peek
 
   function showTakeover(kind, icon, title, body, value, ms) {
+    // Nothing takes the pill from under the cursor. A volume or brightness
+    // change made on the card is already shown there, and morphing the card
+    // into a capsule would drop the hover and tuck the pill a moment later.
+    // finishNotification() leaves a toast to the shell while this holds.
+    if (hovered) return
     takeover = kind; tIcon = icon; tTitle = title; tBody = body; tValue = value
     if (kind !== "notif") { tHasAction = false; keepToast = false }
     takeTimer.interval = ms
@@ -220,12 +225,9 @@ Item {
   }
   Timer { id: takeTimer; onTriggered: root.endTakeover() }
   Timer { id: peekTimer; interval: 3000; onTriggered: root.peek = false }
-  // Losing the hover while the pill is down gets a longer grace before the
-  // tuck: page switches shrink the card under a cursor parked near its
-  // bottom edge, and reaching the lower buttons drifts past it, and both
-  // used to tuck the pill mid-use. A deliberate leave still folds it, just
-  // a beat later.
-  Timer { id: leaveTimer; interval: root.expanded ? 700 : 250; onTriggered: root.hovered = false }
+  // A cursor that slips out of the hover zone gets a moment to come back
+  // before the pill folds: drifting off an edge button should not tuck it.
+  Timer { id: leaveTimer; interval: root.expanded ? 500 : 250; onTriggered: root.hovered = false }
 
   // Pop open for a moment when the track changes.
   property string lastTrack: ""
@@ -274,6 +276,10 @@ Item {
     var actionable = nActions.length >= 2
     // Silenced means silent: nothing on the island, and the toast stays suppressed.
     if (stDnd) return
+    // While the pill is under the cursor its toast would be refused (see
+    // showTakeover) and killing the shell's here would leave it unseen, so
+    // the notification stays with the shell's own toast until the hover ends.
+    if (hovered) return
     tActionLabel = actionable ? (nActions[1] || "Open") : ""
     showTakeover("notif", s[0].charAt(0).toUpperCase(), s[2], s[3], 0, actionable ? 8000 : 4500)
     tHasAction = actionable
@@ -588,6 +594,9 @@ Item {
         lyrics: root.lyricsEnabled, lyricIdx: root.lyricIndex, lyricLines: root.hasSyncedLines ? root.lyrics.lines.length : 0,
         pillW: Math.round(pill.width), pillY: Math.round(pill.y),
         wifi: root.wifiLabel, bt: root.btLabel, bright: Math.round(Math.max(0, root.brightVal) * 100), tucked: root.tucked, home: root.desktopEmpty, peek: root.peek,
+        panel: root.panelOpen, hovered: root.hovered,
+        zone: [Math.round(hitZone.x), Math.round(hitZone.y), Math.round(hitZone.width), Math.round(hitZone.height)],
+        pillH: Math.round(pill.height),
         controls: root.panelControls.map(function(c) { return c.id }) })
     }
   }
@@ -615,13 +624,15 @@ Item {
   //      is actually on the bar: the panel opens from that widget's slot, so
   //      summoning a panel whose widget is not placed finds nothing.
   property var barWidgetIds: ({})
+  // A clone keeps the trailing name: kushal.network for omarchy.network.
+  function sameWidget(left, right) {
+    if (left === right) return true
+    var short = String(right).split(".").pop()
+    return left.indexOf("." + short) === left.length - short.length - 1
+  }
   function hasBarEntry(id) {
-    var short = String(id).split(".").pop()
-    for (var key in barWidgetIds) {
-      if (key === id) return true
-      // A clone keeps the trailing name: kushal.network for omarchy.network.
-      if (key.indexOf("." + short) === key.length - short.length - 1) return true
-    }
+    for (var key in barWidgetIds)
+      if (sameWidget(key, id)) return true
     return false
   }
   readonly property var panelCatalog: [
@@ -638,8 +649,14 @@ Item {
     return c.id !== "omarchy.network" && c.id !== "omarchy.bluetooth"
       && c.id !== "omarchy.audio" && c.id !== "omarchy.monitor" && hasBarEntry(c.id)
   })
+  // The card folds once the summoned panel reports open, with a short fuse
+  // in case it never does: between the summons and the panel opening neither
+  // the hover nor the panel holds the pill, and folding in that beat would
+  // let the pill start tucking and bounce back when the hold arrives.
+  Timer { id: panelFold; interval: 600; onTriggered: root.hovered = false }
+  onPanelOpenChanged: if (panelOpen && panelFold.running) { panelFold.stop(); hovered = false }
   function openPanel(id) {
-    hovered = false
+    panelFold.restart()
     // The shell summons the widget's panel over IPC; it answers "unknown"
     // into its own log when the widget is gone, so a stale chip is harmless.
     Quickshell.execDetached(["omarchy-shell", "shell", "summon", id])
@@ -724,6 +741,10 @@ Item {
   readonly property real compactW: (hasMedia ? 222 : 132) + activeCount * 20
   readonly property real compactH: 32
   readonly property real topGap: 4   // gap between the screen edge and the pill
+  // The biggest the hover card gets, whatever the page. The hover zone is
+  // sized from these so that it never changes under the cursor (see hitZone).
+  readonly property real maxCardW: 460
+  readonly property real maxCardH: 210
 
   // ---- Auto-hide: the pill tucks itself up into the top edge with a few
   //      pixels showing whenever there is nothing to say and something on
@@ -733,19 +754,31 @@ Item {
   //      false in this plugin's settings to keep it always out.
   readonly property bool autoHide: !(settings && settings.autoHide === false)
   readonly property real tuckedPeek: 3
-  // Forgiving ground below the pill while it is down, in pixels.
+  // Forgiving ground around the pill while it is hovered, in pixels.
   readonly property real hoverMargin: 24
   readonly property bool desktopEmpty: {
     var ws = Hyprland.focusedWorkspace
     return !(ws && ws.toplevels && ws.toplevels.values.length > 0)
   }
-  // A panel opened from the controls card (Wi-Fi, Bluetooth, volume, ...)
-  // keeps the pill down while it is open: the cursor moves into that panel,
-  // and the pill used to tuck away in the middle of using it.
+  // Whether one of the panels the controls card can summon (Wi-Fi, Bluetooth,
+  // volume, ...) is open. They keep the pill down while they are: the cursor
+  // moves into the panel, and the pill used to tuck away mid-use. The shell's
+  // plugin API will not tell a service plugin this, but the panels are windows
+  // in this same Quickshell process, so Quickshell.windows shows them: an open
+  // one names its owner, and the owner carries the plugin id. Checked at every
+  // step, so a shell that builds its panels differently just leaves this
+  // false and the pill tucks as before.
   readonly property bool panelOpen: {
-    if (!shell || typeof shell.isPluginOpen !== "function") return false
-    for (var i = 0; i < panelCatalog.length; i++)
-      if (shell.isPluginOpen(panelCatalog[i].id)) return true
+    var list = Quickshell.windows ? Quickshell.windows.values : []
+    for (var i = 0; i < list.length; i++) {
+      var w = list[i]
+      if (!w || w.open !== true) continue
+      var owner = w.owner
+      var id = owner ? String(owner.moduleName || "") : ""
+      if (id === "") continue
+      for (var j = 0; j < panelCatalog.length; j++)
+        if (sameWidget(id, panelCatalog[j].id)) return true
+    }
     return false
   }
   readonly property bool tucked: autoHide && !desktopEmpty && takeover === "" && !expanded && !panelOpen
@@ -788,14 +821,14 @@ Item {
     if (takeover === "volume" || takeover === "brightness") return 260
     if (takeover === "workspace") return 130
     if (takeover === "caps") return 200
-    if (expanded) return 460
+    if (expanded) return maxCardW
     return compactW
   }
   readonly property real targetH: {
     if (takeover === "notif") return 64
     if (takeover === "volume" || takeover === "brightness") return 48
     if (takeover === "workspace" || takeover === "caps") return 44
-    if (expanded) return page === 0 ? (hasMedia ? 188 : 140) : (page === 2 ? 184 : 210)
+    if (expanded) return page === 0 ? (hasMedia ? 188 : 140) : (page === 2 ? 184 : maxCardH)
     return compactH
   }
 
@@ -810,22 +843,23 @@ Item {
     WlrLayershell.layer: WlrLayer.Top
     WlrLayershell.namespace: "maestro-island"
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-    // Only the hit zone takes input: the pill plus, while it is down, the
-    // sliver of gap above it, so a cursor resting at the top edge does not
-    // make the pill oscillate between tucked and shown. Glow and tooltip
-    // are visual only.
+    // Only the hit zone takes input. Glow and tooltip are visual only.
     mask: Region { item: hitZone }
 
     Item {
       id: hitZone
-      x: pill.x
+      // Two shapes. Not hovered: the pill itself plus the sliver of gap above
+      // it, following its springs, so a cursor resting at the top edge does not
+      // make the pill oscillate between tucked and shown, and one merely resting
+      // where a peeking card lands is not read as reaching for it.
+      // Hovered: one fixed rectangle the tallest card fits in, with a little
+      // ground around it. It follows none of the springs and does not shrink
+      // when a swipe swaps a tall card for a short one, so the cursor can
+      // neither outrun the card opening under it nor fall out of it mid-swipe.
+      x: root.hovered ? (parent.width - root.maxCardW) / 2 - root.hoverMargin : pill.x
       y: 0
-      width: pill.width
-      // While the pill is down, the zone reaches a little past its bottom
-      // edge: the buttons ride that edge and a few pixels of drift used to
-      // count as a leave and drop the hover mid-click. Tucked, only the
-      // sliver takes input, as before.
-      height: pill.y + pill.height + (root.expanded ? root.hoverMargin : 0)
+      width: root.hovered ? root.maxCardW + 2 * root.hoverMargin : pill.width
+      height: root.hovered ? root.topGap + root.maxCardH + root.hoverMargin : pill.y + pill.height
 
       HoverHandler {
         onHoveredChanged: {
