@@ -49,10 +49,9 @@ Hover the Island and click the battery, Wi-Fi or Bluetooth shortcut in the
 top-right corner of the first card. Each icon opens its own section of the
 card: battery details and power profiles, the nearby Wi-Fi network list, or the
 Bluetooth device list. The controls card keeps only the output, microphone and
-display sliders, so those three controls are not repeated there. A menu stays
-open while you read it — a pointer drifting off the card does not fold it.
-Press Escape, the close button, or the same shortcut to return to the main
-card. The stock power, network and Bluetooth bar widgets are not needed for
+display sliders, so those three controls are not repeated there. A menu never
+times out while the pointer is on it; move the pointer off the card to fold
+it, or press Escape, the close button, or the same shortcut. The stock power, network and Bluetooth bar widgets are not needed for
 these controls. Notification history remains owned by Omarchy's notification
 service.
 

@@ -243,13 +243,15 @@ Item {
   // before the pill folds: drifting off an edge button should not tuck it.
   Timer {
     id: leaveTimer
-    interval: root.expanded ? 500 : 250
+    // A menu gets a slightly longer grace than the hover card, so a slip off
+    // an edge row does not dismiss it mid-read. While the pointer stays on the
+    // card the timer is stopped outright, so a menu never times out under you.
+    interval: root.settingsMenuOpen ? 700 : (root.expanded ? 500 : 250)
     onTriggered: {
       root.hovered = false
-      // A hidden menu is a place you are reading, not a hover peek. It stays
-      // up until Escape, the close button or the same shortcut folds it, so a
-      // drifting pointer can never time it out from under you.
-      if (!root.settingsMenuOpen) root.forcedOpen = false
+      root.forcedOpen = false
+      // Hovering away is the natural way out of a menu, just like the card.
+      if (root.settingsMenuOpen) root.closeSettingsMenu()
     }
   }
 
