@@ -245,9 +245,11 @@ Item {
     id: leaveTimer
     interval: root.expanded ? 500 : 250
     onTriggered: {
-      root.closeSettingsMenu()
       root.hovered = false
-      root.forcedOpen = false
+      // A hidden menu is a place you are reading, not a hover peek. It stays
+      // up until Escape, the close button or the same shortcut folds it, so a
+      // drifting pointer can never time it out from under you.
+      if (!root.settingsMenuOpen) root.forcedOpen = false
     }
   }
 
@@ -535,13 +537,19 @@ Item {
   Timer { interval: 1800000; running: true; repeat: true; triggeredOnStart: true; onTriggered: if (root.weatherEnabled && !weatherProc.running) weatherProc.running = true }
   Timer { id: sudoRecheck; interval: 4000; onTriggered: if (!sudoProc.running) sudoProc.running = true }
   Component.onCompleted: sudoProc.running = true
+  // Quickshell fills the network list only while something asks for scans, so
+  // the island runs the scanner while it is on screen, and keeps it running
+  // for as long as the Wi-Fi menu is open even if the pointer wanders off.
+  function syncWifiScanner() {
+    if (wifiDevice) wifiDevice.scannerEnabled = hovered
+      || (settingsMenuOpen && settingsFocus === "wifi")
+  }
   onHoveredChanged: {
     if (hovered) { refreshStatus(); if (!sudoProc.running) sudoProc.running = true }
     else page = 0
-    // Quickshell fills the network list only while something asks for scans,
-    // so the island runs the scanner while it is on screen.
-    if (wifiDevice) wifiDevice.scannerEnabled = hovered
+    syncWifiScanner()
   }
+  onSettingsFocusChanged: syncWifiScanner()
 
   // ---- System glance: only sampled while page 1 is on screen.
   property var cpuHist: []
@@ -737,9 +745,12 @@ Item {
   }
   // The surface only takes keyboard focus while a menu is open; give the key
   // catcher active focus then so Escape can close it.
-  onSettingsMenuOpenChanged: if (settingsMenuOpen) Qt.callLater(function() {
-    if (keyCatcher) keyCatcher.forceActiveFocus()
-  })
+  onSettingsMenuOpenChanged: {
+    syncWifiScanner()
+    if (settingsMenuOpen) Qt.callLater(function() {
+      if (keyCatcher) keyCatcher.forceActiveFocus()
+    })
+  }
 
   // ---- Native controls: the same services the bar's own panels use, wired
   //      into rows on the controls card. Toggles and sliders act right on the
