@@ -8,9 +8,11 @@ import Quickshell.Bluetooth
 import Quickshell.Networking
 import Quickshell.Services.Mpris
 import Quickshell.Services.Pipewire
+import Quickshell.Services.UPower
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui as Ui
+import "BatteryModel.js" as BatteryModel
 import "Lyrics.js" as Lyrics
 
 // A Dynamic Island for the top of the bar: a floating pill that hangs just
@@ -55,6 +57,7 @@ Item {
       } catch (e) { /* keep the last good settings while the file is mid-write */ }
     }
   }
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   // ---- Theme. The pill itself stays black; everything on it follows the theme.
   // The pill is black whatever the theme, so theme text colours are lifted to a minimum
@@ -114,7 +117,7 @@ Item {
   Timer {
     interval: 1000
     repeat: true
-    running: root.expanded && root.hasMedia && (root.page === 0 || root.page === 3)
+    running: root.expanded && root.hasMedia && (root.page === 0 || root.page === root.lyricsPage)
     triggeredOnStart: true
     onTriggered: root.syncPosition()
   }
@@ -127,6 +130,7 @@ Item {
   readonly property string lyricsUA: "omarchy-island-plugin/1.2 (+https://github.com/Fantomas175/omarchy-island-plugin)"
   property var lyrics: null            // a Lyrics.build() shape for the current track
   property int lyricsSerial: 0
+  readonly property int lyricsPage: 3
   readonly property int pageCount: lyricsEnabled ? 4 : 3
   readonly property bool hasSyncedLines: !!lyrics && lyrics.lines.length > 0
   readonly property bool hasPlainLines: !!lyrics && lyrics.plain !== ""
@@ -196,23 +200,33 @@ Item {
   // ---- Takeover state. "" means idle; otherwise notif | volume | brightness | workspace | caps.
   property string takeover: ""
   property string tIcon: ""
+  property string tAppName: ""
   property string tTitle: ""
   property string tBody: ""
+  property var notificationActions: []
   property real tValue: 0
   property bool tHasAction: false
-  property string tActionLabel: ""
   property bool keepToast: false
   property bool hovered: false
   property bool peek: false
-  property int page: 0               // hover card: 0 = now playing, 1 = controls, 2 = launch + system, 3 = lyrics
-  readonly property bool expanded: hovered || peek
+  // Held open from outside (the `expand` IPC used by scripts and screenshots).
+  // It must not masquerade as a real hover, or the pill would never tuck again
+  // once the caller walks away without asking it to fold.
+  property bool forcedOpen: false
+  property bool settingsMenuOpen: false
+  property string settingsFocus: "battery"
+  property int page: 0               // hover card: 0 = now playing, 1 = controls, 2 = system, 3 = lyrics
+  readonly property bool expanded: hovered || peek || forcedOpen || settingsMenuOpen
+  // Even a forgotten IPC expansion cannot pin the pill forever.
+  Timer { id: forcedTimer; interval: 30000; onTriggered: root.forcedOpen = false }
+  onForcedOpenChanged: if (forcedOpen) { forcedTimer.restart(); leaveTimer.stop() }
 
   function showTakeover(kind, icon, title, body, value, ms) {
     // Nothing takes the pill from under the cursor. A volume or brightness
     // change made on the card is already shown there, and morphing the card
     // into a capsule would drop the hover and tuck the pill a moment later.
     // finishNotification() leaves a toast to the shell while this holds.
-    if (hovered) return
+    if (hovered || forcedOpen || settingsMenuOpen) return
     takeover = kind; tIcon = icon; tTitle = title; tBody = body; tValue = value
     if (kind !== "notif") { tHasAction = false; keepToast = false }
     takeTimer.interval = ms
@@ -227,7 +241,15 @@ Item {
   Timer { id: peekTimer; interval: 3000; onTriggered: root.peek = false }
   // A cursor that slips out of the hover zone gets a moment to come back
   // before the pill folds: drifting off an edge button should not tuck it.
-  Timer { id: leaveTimer; interval: root.expanded ? 500 : 250; onTriggered: root.hovered = false }
+  Timer {
+    id: leaveTimer
+    interval: root.expanded ? 500 : 250
+    onTriggered: {
+      root.closeSettingsMenu()
+      root.hovered = false
+      root.forcedOpen = false
+    }
+  }
 
   // Pop open for a moment when the track changes.
   property string lastTrack: ""
@@ -262,10 +284,10 @@ Item {
         var m = line.match(/^\s*string "(.*)"$/)
         if (!m) return
         if (root.nStage === 1) {
-          root.nStrings.push(m[1])
+          root.nStrings.push(m[1].slice(0, 512))
           if (root.nStrings.length === 4) root.nStage = 2
         } else {
-          root.nActions.push(m[1])
+          if (root.nActions.length < 20) root.nActions.push(m[1].slice(0, 128))
         }
       }
     }
@@ -273,35 +295,52 @@ Item {
   function finishNotification() {
     var s = nStrings
     if (s[0] === "omarchy-action" || (s[2] === "" && s[3] === "")) return
-    var actionable = nActions.length >= 2
     // Silenced means silent: nothing on the island, and the toast stays suppressed.
     if (stDnd) return
     // While the pill is under the cursor its toast would be refused (see
     // showTakeover) and killing the shell's here would leave it unseen, so
     // the notification stays with the shell's own toast until the hover ends.
-    if (hovered) return
-    tActionLabel = actionable ? (nActions[1] || "Open") : ""
-    showTakeover("notif", s[0].charAt(0).toUpperCase(), s[2], s[3], 0, actionable ? 8000 : 4500)
+    if (hovered || forcedOpen || settingsMenuOpen) return
+    tAppName = BatteryModel.notificationText(s[0], 128)
+    tIcon = BatteryModel.safeIconName(s[1])
+    notificationActions = BatteryModel.notificationActions(nActions)
+    var actionable = notificationActions.length > 0
+    showTakeover("notif", "", BatteryModel.notificationText(s[2], 512),
+      BatteryModel.notificationText(s[3], 1024), 0, actionable ? 8000 : 4500)
     tHasAction = actionable
     keepToast = actionable
     if (!actionable) toastKill.restart()
   }
-  function dismissNotification() { endTakeover(); keepToast = false; toastKill.restart() }
-  function invokeNotification() {
-    Quickshell.execDetached(["omarchy-shell", "-q", "notifications", "invokeAction", "1"])
+  function dismissNotification() {
     keepToast = false
     endTakeover()
+    Quickshell.execDetached(["omarchy-shell", "-q", "notifications", "dismissOne"])
+  }
+  function invokeNotification(actionIndex) {
+    if (actionIndex > 0)
+      Quickshell.execDetached(["omarchy-shell", "-q", "notifications", "invokeAction", String(actionIndex)])
+    else
+      Quickshell.execDetached(["omarchy-shell", "-q", "notifications", "invokeLast"])
+    keepToast = false
+    endTakeover()
+  }
+  function openNotificationActions() {
+    keepToast = false
+    endTakeover()
+    Quickshell.execDetached(["omarchy-shell", "-q", "notifications", "keyboard"])
+  }
+  readonly property string notificationIconSource: {
+    var icon = BatteryModel.safeIconName(tIcon)
+    return icon ? Quickshell.iconPath(icon, true) : ""
   }
 
   // The island replaces the shell's own toast, so clear it as soon as it lands.
   // The notification stays in the shell's history.
-  Process { id: killProc; command: ["omarchy-shell", "-q", "notifications", "dismissAll"] }
+  Process { id: killProc; command: ["omarchy-shell", "-q", "notifications", "dismissOne"] }
   Timer {
     id: toastKill
     interval: 60
-    repeat: true
-    property int n: 0
-    onTriggered: { if (!killProc.running) killProc.running = true; if (++n >= 3) { stop(); n = 0 } }
+    onTriggered: if (!killProc.running) killProc.running = true
   }
 
   // ---- Volume
@@ -309,6 +348,10 @@ Item {
   PwObjectTracker { objects: root.sink ? [root.sink] : [] }
   readonly property real vol: sink && sink.audio ? sink.audio.volume : -1
   readonly property bool muted: sink && sink.audio ? sink.audio.muted : false
+  readonly property var source: Pipewire.defaultAudioSource
+  PwObjectTracker { objects: root.source ? [root.source] : [] }
+  readonly property real micVol: source && source.audio ? source.audio.volume : -1
+  readonly property bool micMuted: source && source.audio ? source.audio.muted : false
   property bool volReady: false
   Timer { interval: 1500; running: true; onTriggered: root.volReady = true }
   onVolChanged: if (volReady && vol >= 0) showVolume()
@@ -572,9 +615,17 @@ Item {
       if (action === "prev") p.previous(); else if (action === "next") p.next(); else p.togglePlaying()
       return "ok"
     }
-    function expand(on: string): string { root.hovered = on === "1"; return "ok" }
+    function expand(on: string): string { root.forcedOpen = on === "1"; return "ok" }
     function setOpacity(v: string): string { var f = parseFloat(v); if (isNaN(f)) return "invalid"; root.saveOpacity(Math.max(0.3, Math.min(1, f))); return "ok" }
     function setPage(n: string): string { root.page = Math.max(0, Math.min(root.pageCount - 1, parseInt(n) || 0)); return "ok" }
+    // `menu battery|wifi|bluetooth` opens that hidden section (and toggles it
+    // closed when it is already showing), for scripts and screenshots.
+    function menu(section: string): string {
+      var s = String(section || "")
+      if (s !== "battery" && s !== "wifi" && s !== "bluetooth") return "invalid"
+      root.toggleSettingsMenu(s)
+      return root.settingsMenuOpen ? root.settingsFocus : "closed"
+    }
     function scroll(dir: string): string { root.scrollVolume(dir === "up" ? 1 : -1); return "ok" }
     // `panel wifi` (or the raw widget id, omarchy.network) opens that bar panel.
     function panel(name: string): string {
@@ -594,7 +645,8 @@ Item {
         lyrics: root.lyricsEnabled, lyricIdx: root.lyricIndex, lyricLines: root.hasSyncedLines ? root.lyrics.lines.length : 0,
         pillW: Math.round(pill.width), pillY: Math.round(pill.y),
         wifi: root.wifiLabel, bt: root.btLabel, bright: Math.round(Math.max(0, root.brightVal) * 100), tucked: root.tucked, home: root.desktopEmpty, peek: root.peek,
-        panel: root.panelOpen, hovered: root.hovered,
+        panel: root.panelOpen, hovered: root.hovered, forced: root.forcedOpen,
+        settingsMenu: root.settingsMenuOpen, settingsFocus: root.settingsFocus,
         zone: [Math.round(hitZone.x), Math.round(hitZone.y), Math.round(hitZone.width), Math.round(hitZone.height)],
         pillH: Math.round(pill.height),
         controls: root.panelControls.map(function(c) { return c.id }) })
@@ -607,6 +659,10 @@ Item {
   function toggleMute() {
     if (sink && sink.audio) sink.audio.muted = !sink.audio.muted
     else Quickshell.execDetached(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+  }
+  function toggleMicMute() {
+    if (source && source.audio) source.audio.muted = !source.audio.muted
+    else Quickshell.execDetached(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
   }
   function volGlyph() {
     var v = muted ? 0 : vol
@@ -661,6 +717,29 @@ Item {
     // into its own log when the widget is gone, so a stale chip is harmless.
     Quickshell.execDetached(["omarchy-shell", "shell", "summon", id])
   }
+  function toggleSettingsMenu(section) {
+    if (section !== "battery" && section !== "wifi" && section !== "bluetooth") return
+    if (settingsMenuOpen && settingsFocus === section) {
+      settingsMenuOpen = false
+      return
+    }
+    settingsFocus = section
+    settingsMenuOpen = true
+    endTakeover()
+    peek = false
+    peekTimer.stop()
+    // A pending hover-leave timer must not fold a menu that was just opened
+    // from the keyboard.
+    leaveTimer.stop()
+  }
+  function closeSettingsMenu() {
+    settingsMenuOpen = false
+  }
+  // The surface only takes keyboard focus while a menu is open; give the key
+  // catcher active focus then so Escape can close it.
+  onSettingsMenuOpenChanged: if (settingsMenuOpen) Qt.callLater(function() {
+    if (keyCatcher) keyCatcher.forceActiveFocus()
+  })
 
   // ---- Native controls: the same services the bar's own panels use, wired
   //      into rows on the controls card. Toggles and sliders act right on the
@@ -703,6 +782,288 @@ Item {
     : btConnectedName !== "" ? btConnectedName
     : "Not connected"
 
+  // ---- Hidden menus: the same NetworkManager and BlueZ objects Omarchy's own
+  //      panels read, projected into compact clickable rows. Rows carry plain
+  //      values rather than live service objects, so a scan that removes a
+  //      network or device cannot leave a delegate holding a dangling wrapper.
+  property int menuTick: 0
+  Timer {
+    interval: 2000
+    repeat: true
+    running: root.settingsMenuOpen
+    triggeredOnStart: true
+    onTriggered: root.menuTick++
+  }
+
+  function wifiSignalGlyph(strength) {
+    var s = Number(strength) || 0
+    return s >= 0.6 ? "󰤨" : s >= 0.5 ? "󰤥" : s >= 0.4 ? "󰤢" : s >= 0.15 ? "󰤟" : "󰤯"
+  }
+  function wifiIsSecured(security) {
+    return security !== WifiSecurityType.Open && security !== WifiSecurityType.Owe
+  }
+  readonly property var wifiNetworkRows: {
+    var tick = root.menuTick
+    if (tick < 0) return []
+    var nets = root.wifiDevice && root.wifiDevice.networks ? root.wifiDevice.networks.values : []
+    var rows = []
+    for (var i = 0; i < nets.length; i++) {
+      var n = nets[i]
+      if (!n || !n.name || String(n.name) === "") continue
+      if (!n.connected && !n.known && !(Number(n.signalStrength) > 0.05)) continue
+      rows.push({
+        ssid: String(n.name),
+        connected: !!n.connected,
+        known: !!n.known,
+        signal: Number(n.signalStrength) || 0,
+        secured: root.wifiIsSecured(n.security)
+      })
+    }
+    rows.sort(function(a, b) {
+      if (a.connected !== b.connected) return a.connected ? -1 : 1
+      if (a.known !== b.known) return a.known ? -1 : 1
+      return b.signal - a.signal
+    })
+    return rows.slice(0, 6)
+  }
+  function wifiNetworkFor(ssid) {
+    var nets = root.wifiDevice && root.wifiDevice.networks ? root.wifiDevice.networks.values : []
+    for (var i = 0; i < nets.length; i++)
+      if (nets[i] && String(nets[i].name || "") === ssid) return nets[i]
+    return null
+  }
+  function pressWifiRow(row) {
+    if (!row) return
+    var net = root.wifiNetworkFor(row.ssid)
+    if (!net) return
+    if (net.connected) {
+      var off = ["omarchy-network-wifi", "disconnect"]
+      if (root.wifiDevice && root.wifiDevice.name) off = off.concat(["--", root.wifiDevice.name])
+      Quickshell.execDetached(off)
+      return
+    }
+    // Saved profiles and open networks connect straight from here. A new
+    // secured network needs a passphrase, so hand that one to the stock panel,
+    // which already owns the prompt and the secret handling.
+    if (!row.known && row.secured) {
+      root.closeSettingsMenu()
+      root.openPanel("omarchy.network")
+      return
+    }
+    var on = ["omarchy-network-wifi", "connect"]
+    if (root.wifiDevice && root.wifiDevice.name) on = on.concat(["--interface", root.wifiDevice.name])
+    on = on.concat(["--", row.ssid])
+    Quickshell.execDetached(on)
+  }
+  function toggleWifiRadio() {
+    Quickshell.execDetached(["omarchy-network-wifi", Networking.wifiEnabled ? "off" : "on"])
+  }
+
+  function bluetoothLabel(dev) {
+    if (!dev) return ""
+    var name = String(dev.name || dev.deviceName || "")
+    return name !== "" ? name : String(dev.address || "")
+  }
+  function bluetoothKnown(dev) {
+    return !!(dev && (dev.paired || dev.bonded || dev.trusted))
+  }
+  readonly property var bluetoothRows: {
+    var tick = root.menuTick
+    if (tick < 0) return []
+    var list = Bluetooth.devices ? Bluetooth.devices.values : []
+    var rows = []
+    for (var i = 0; i < list.length; i++) {
+      var d = list[i]
+      if (!d) continue
+      var known = root.bluetoothKnown(d)
+      if (!d.connected && !known && !(root.btAdapter && root.btAdapter.discovering)) continue
+      var label = root.bluetoothLabel(d)
+      if (label === "") continue
+      rows.push({
+        address: String(d.address || ""),
+        name: label,
+        connected: !!d.connected,
+        known: known,
+        battery: d.batteryAvailable ? Number(d.battery) : -1
+      })
+    }
+    rows.sort(function(a, b) {
+      if (a.connected !== b.connected) return a.connected ? -1 : 1
+      if (a.known !== b.known) return a.known ? -1 : 1
+      return a.name.localeCompare(b.name)
+    })
+    return rows.slice(0, 6)
+  }
+  function bluetoothDeviceFor(address) {
+    var list = Bluetooth.devices ? Bluetooth.devices.values : []
+    for (var i = 0; i < list.length; i++)
+      if (list[i] && String(list[i].address || "") === address) return list[i]
+    return null
+  }
+  function pressBluetoothRow(row) {
+    if (!row || row.address === "") return
+    var action = row.connected ? "disconnect" : (row.known ? "connect" : "pair")
+    Quickshell.execDetached(["omarchy-bluetooth", action, "--", row.address])
+  }
+  function toggleBluetoothRadio() {
+    if (root.btAdapter) Quickshell.execDetached(["omarchy-bluetooth", root.btAdapter.enabled ? "off" : "on"])
+  }
+
+  // Discovery runs only while the Bluetooth section is on screen. BlueZ
+  // rejects a start while the adapter is powering up and a scan can also time
+  // out on its own, so keep nudging it back on. The debt flag lets the stop
+  // below survive a write that BlueZ had not confirmed yet, the same guard
+  // Omarchy's own Bluetooth panel uses to avoid leaking an inquiry session.
+  readonly property bool btScanning: settingsMenuOpen && settingsFocus === "bluetooth"
+    && btAdapter !== null && btAdapter.enabled
+  property bool btOwesStop: false
+  Timer {
+    interval: 1000
+    repeat: true
+    triggeredOnStart: true
+    running: root.btScanning && !root.btAdapter.discovering
+    onTriggered: {
+      root.btOwesStop = true
+      root.btAdapter.discovering = true
+    }
+  }
+  Timer {
+    interval: 1000
+    repeat: true
+    running: !root.btScanning && root.btOwesStop
+      && root.btAdapter !== null && root.btAdapter.discovering
+    onTriggered: root.btAdapter.discovering = false
+  }
+  Connections {
+    target: root.btAdapter
+    function onDiscoveringChanged() {
+      if (root.btAdapter && !root.btAdapter.discovering) root.btOwesStop = false
+    }
+  }
+
+  readonly property string settingsTitle: settingsFocus === "wifi" ? strings.t("wifi.title")
+    : settingsFocus === "bluetooth" ? strings.t("bluetooth.title") : strings.t("battery.title")
+  readonly property string settingsGlyph: settingsFocus === "wifi"
+      ? (root.connectedWifi ? "󰤨" : (Networking.wifiEnabled ? "󰤭" : "󰤮"))
+    : settingsFocus === "bluetooth"
+      ? (root.btAdapter && root.btAdapter.enabled ? (root.btConnectedName !== "" ? "󰂱" : "󰂯") : "󰂲")
+    : root.batteryGlyph
+  readonly property string settingsStatus: settingsFocus === "wifi" ? root.wifiLabel
+    : settingsFocus === "bluetooth" ? root.btLabel
+    : root.batteryStateLabel + (root.batteryInfo.rate ? " · " + root.batteryReading("rate") : "")
+
+  // ---- Battery: live UPower state, the same readings as the Omarchy power
+  //      panel, and the battery service's persisted 24-hour usage tally.
+  readonly property var batteryDevice: UPower.displayDevice
+  readonly property bool batteryPresent: !!(batteryDevice && batteryDevice.isPresent)
+  readonly property real batteryFraction: batteryPresent
+    ? Math.max(0, Math.min(1, Number(batteryDevice.percentage) || 0)) : 0
+  readonly property string batteryGlyph: {
+    if (!batteryPresent) return "󰂑"
+    if (!UPower.onBattery && batteryDevice.state !== UPowerDeviceState.FullyCharged) {
+      var chargingIcons = ["󰢜", "󰂆", "󰂇", "󰂈", "󰢝", "󰂉", "󰢞", "󰂊", "󰂋", "󰂅"]
+      return chargingIcons[Math.max(0, Math.min(9, Math.floor(batteryFraction * 10)))]
+    }
+    var icons = ["󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"]
+    return icons[Math.max(0, Math.min(9, Math.floor(batteryFraction * 10)))]
+  }
+  readonly property bool batteryPageActive: settingsMenuOpen && settingsFocus === "battery"
+  readonly property string batteryStateLabel: {
+    if (!batteryPresent) return strings.t("battery.notDetected")
+    if (batteryDevice.state === UPowerDeviceState.FullyCharged) return strings.t("battery.fullyCharged")
+    return UPower.onBattery ? strings.t("battery.discharging") : strings.t("battery.charging")
+  }
+  property var batteryInfo: ({})
+  property var batteryUsage: ({})
+  property var batteryHistory: ({ columns: [], screen: 0, used: 0 })
+  property var powerProfiles: []
+  property string activePowerProfile: ""
+
+  readonly property string batteryStateDir: {
+    var stateHome = Quickshell.env("XDG_STATE_HOME")
+    if (!stateHome) stateHome = Quickshell.env("HOME") + "/.local/state"
+    return stateHome + "/omarchy/battery"
+  }
+  FileView {
+    id: batteryUsageFile
+    path: root.batteryStateDir + "/usage.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      var raw = text()
+      if (raw.length > 65536) return
+      try {
+        var parsed = JSON.parse(raw)
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
+        root.batteryUsage = parsed
+        root.batteryHistory = BatteryModel.usageSummary(parsed, Math.floor(Date.now() / 1000))
+      } catch (e) {
+        // Keep the most recent valid history while the file is being replaced.
+      }
+    }
+  }
+
+  Process {
+    id: batteryStatusProc
+    command: ["omarchy-battery-status", "--shell"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var parsed = BatteryModel.parseStatus(text)
+        if (Object.keys(parsed).length > 0) root.batteryInfo = parsed
+      }
+    }
+  }
+  Process {
+    id: powerProfilesProc
+    command: ["powerprofilesctl", "list"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.powerProfiles = BatteryModel.parseProfiles(text)
+    }
+  }
+  Process {
+    id: activePowerProfileProc
+    command: ["powerprofilesctl", "get"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var profile = text.trim()
+        if (/^[A-Za-z0-9_-]{1,32}$/.test(profile)) root.activePowerProfile = profile
+      }
+    }
+  }
+  Process { id: setPowerProfileProc }
+  function refreshBattery() {
+    if (batteryPresent && !batteryStatusProc.running) batteryStatusProc.running = true
+    if (!powerProfilesProc.running) powerProfilesProc.running = true
+    if (!activePowerProfileProc.running) activePowerProfileProc.running = true
+    batteryUsageFile.reload()
+    batteryHistory = BatteryModel.usageSummary(batteryUsage, Math.floor(Date.now() / 1000))
+  }
+  function batteryReading(key) {
+    return BatteryModel.localizeReading(batteryInfo[key] || "", function(value, decimals) {
+      return Commons.I18n.formatNumber(value, decimals)
+    })
+  }
+  function setPowerProfile(profile) {
+    if (powerProfiles.indexOf(profile) < 0 || setPowerProfileProc.running) return
+    activePowerProfile = profile
+    setPowerProfileProc.command = ["omarchy-powerprofiles-set", UPower.onBattery ? "battery" : "ac", profile]
+    setPowerProfileProc.running = true
+    powerProfileRecheck.restart()
+  }
+  Timer {
+    interval: 30000
+    running: root.batteryPageActive
+    repeat: true
+    triggeredOnStart: true
+    onTriggered: root.refreshBattery()
+  }
+  Timer { id: powerProfileRecheck; interval: 1500; onTriggered: root.refreshBattery() }
+  onBatteryPageActiveChanged: if (batteryPageActive) refreshBattery()
+
   // ---- Tooltips: hover an item and its name appears under the pill.
   property string tipText: ""
   property string tipPending: ""
@@ -738,13 +1099,15 @@ Item {
 
   // ---- Geometry. The island is a floating pill: a capsule a few pixels below
   //      the screen edge that grows downward when it has something to say.
+  // The idle pill keeps the clock, the media pulse/title and the status
+  // glyphs; only the battery, Wi-Fi and Bluetooth icons moved to the menus.
   readonly property real compactW: (hasMedia ? 222 : 132) + activeCount * 20
   readonly property real compactH: 32
   readonly property real topGap: 4   // gap between the screen edge and the pill
   // The biggest the hover card gets, whatever the page. The hover zone is
   // sized from these so that it never changes under the cursor (see hitZone).
   readonly property real maxCardW: 460
-  readonly property real maxCardH: 210
+  readonly property real maxCardH: 246
 
   // ---- Auto-hide: the pill tucks itself up into the top edge with a few
   //      pixels showing whenever there is nothing to say and something on
@@ -817,7 +1180,8 @@ Item {
   Timer { interval: 3000; running: true; repeat: true; triggeredOnStart: true; onTriggered: if (!shotProc.running) shotProc.running = true }
 
   readonly property real targetW: {
-    if (takeover === "notif") return tHasAction ? 440 : 380
+    if (takeover === "notif") return notificationActions.length > 1 ? 460
+      : (notificationActions.length > 0 ? 420 : 380)
     if (takeover === "volume" || takeover === "brightness") return 260
     if (takeover === "workspace") return 130
     if (takeover === "caps") return 200
@@ -828,7 +1192,9 @@ Item {
     if (takeover === "notif") return 64
     if (takeover === "volume" || takeover === "brightness") return 48
     if (takeover === "workspace" || takeover === "caps") return 44
-    if (expanded) return page === 0 ? (hasMedia ? 188 : 140) : (page === 2 ? 184 : maxCardH)
+    if (settingsMenuOpen) return maxCardH
+    if (expanded) return page === 0 ? (hasMedia ? 188 : 140)
+      : (page === 1 ? (root.source !== null ? 168 : 140) : (page === 2 ? 184 : maxCardH))
     return compactH
   }
 
@@ -837,14 +1203,24 @@ Item {
     anchors { top: true }
     margins.top: 0
     implicitWidth: 560
-    implicitHeight: 260
+    implicitHeight: 300
     color: "transparent"
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.layer: WlrLayer.Top
     WlrLayershell.namespace: "maestro-island"
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    // A hidden menu takes the keyboard so Escape can fold it away; the rest of
+    // the time the surface asks for no focus and never interrupts typing.
+    WlrLayershell.keyboardFocus: root.settingsMenuOpen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     // Only the hit zone takes input. Glow and tooltip are visual only.
     mask: Region { item: hitZone }
+
+    // Escape returns from a battery/Wi-Fi/Bluetooth menu to the card.
+    Item {
+      id: keyCatcher
+      anchors.fill: parent
+      focus: root.settingsMenuOpen
+      Keys.onEscapePressed: root.closeSettingsMenu()
+    }
 
     Item {
       id: hitZone
@@ -856,15 +1232,23 @@ Item {
       // ground around it. It follows none of the springs and does not shrink
       // when a swipe swaps a tall card for a short one, so the cursor can
       // neither outrun the card opening under it nor fall out of it mid-swipe.
-      x: root.hovered ? (parent.width - root.maxCardW) / 2 - root.hoverMargin : pill.x
+      // An open hidden menu or a scripted expansion also needs the full
+      // rectangle, since neither has to come from a real pointer hover.
+      readonly property bool wide: root.hovered || root.settingsMenuOpen || root.forcedOpen
+      x: wide ? (parent.width - root.maxCardW) / 2 - root.hoverMargin : pill.x
       y: 0
-      width: root.hovered ? root.maxCardW + 2 * root.hoverMargin : pill.width
-      height: root.hovered ? root.topGap + root.maxCardH + root.hoverMargin : pill.y + pill.height
+      width: wide ? root.maxCardW + 2 * root.hoverMargin : pill.width
+      height: wide ? root.topGap + root.maxCardH + root.hoverMargin : pill.y + pill.height
 
       HoverHandler {
         onHoveredChanged: {
-          if (hovered) { leaveTimer.stop(); root.hovered = true }
-          else leaveTimer.restart()
+          if (hovered) {
+            leaveTimer.stop()
+            root.forcedOpen = false
+            root.hovered = true
+          } else {
+            leaveTimer.restart()
+          }
         }
       }
     }
@@ -917,7 +1301,7 @@ Item {
         orientation: Qt.Horizontal
         onWheel: function(event) {
           gestureEnd.restart()
-          if (pill.swiped || root.takeover !== "") return
+          if (pill.swiped || root.takeover !== "" || root.settingsMenuOpen) return
           pill.hAcc += event.angleDelta.x
           if (Math.abs(pill.hAcc) >= 60) {
             // Qt reports a swipe to the right as a negative x delta.
@@ -936,7 +1320,7 @@ Item {
           gestureEnd.restart()
           // Shift + scroll turns the page for touchpads that send no
           // sideways events at all.
-          if ((event.modifiers & Qt.ShiftModifier) && dy !== 0 && !pill.swiped) {
+          if ((event.modifiers & Qt.ShiftModifier) && dy !== 0 && !pill.swiped && !root.settingsMenuOpen) {
             pill.hAcc += dy
             if (Math.abs(pill.hAcc) >= 60) {
               root.page = pill.hAcc < 0 ? (root.page + 1) % root.pageCount
@@ -960,7 +1344,7 @@ Item {
         xAxis.enabled: true
         yAxis.enabled: false
         onTranslationChanged: {
-          if (!active || pill.dragged || !root.expanded || root.takeover !== ""
+          if (!active || pill.dragged || !root.expanded || root.takeover !== "" || root.settingsMenuOpen
               || Math.abs(translation.x) < 40) return
           root.page = translation.x < 0 ? (root.page + 1) % root.pageCount
             : (root.page + root.pageCount - 1) % root.pageCount
@@ -984,12 +1368,14 @@ Item {
         id: view
         anchors.fill: parent
         readonly property bool idle: root.takeover === "" && !root.expanded
-        readonly property bool card0: root.takeover === "" && root.expanded && root.page === 0
-        readonly property bool card1: root.takeover === "" && root.expanded && root.page === 1
-        readonly property bool card2: root.takeover === "" && root.expanded && root.page === 2
-        readonly property bool card3: root.takeover === "" && root.expanded && root.page === 3
+        readonly property bool card0: root.takeover === "" && root.expanded && !root.settingsMenuOpen && root.page === 0
+        readonly property bool card1: root.takeover === "" && root.expanded && !root.settingsMenuOpen && root.page === 1
+        readonly property bool card2: root.takeover === "" && root.expanded && !root.settingsMenuOpen && root.page === 2
+        readonly property bool card3: root.takeover === "" && root.expanded && !root.settingsMenuOpen && root.page === 3
 
-        // ---- Compact
+        // ---- Compact: clock, media and the always-on status glyphs. Battery,
+        //      Wi-Fi and Bluetooth are deliberately absent; they live in the
+        //      hidden menus, opened from the expanded card.
         Row {
           anchors.centerIn: parent
           spacing: 10
@@ -1070,14 +1456,27 @@ Item {
             width: 36; height: 36; radius: 10; color: root.chip
             anchors.verticalCenter: parent.verticalCenter
             Text {
+              visible: root.notificationIconSource === ""
               anchors.centerIn: parent
-              text: root.tIcon; textFormat: Text.PlainText
+              text: root.tAppName ? root.tAppName.charAt(0).toUpperCase() : "󰂚"
+              textFormat: Text.PlainText
               color: root.fg; font.family: Style.font.family; font.pixelSize: 16; font.bold: true
+            }
+            Image {
+              anchors.centerIn: parent
+              width: 22; height: 22
+              source: root.notificationIconSource
+              sourceSize: Qt.size(44, 44)
+              fillMode: Image.PreserveAspectFit
+              visible: status === Image.Ready
+              smooth: true
             }
           }
           Column {
             anchors.verticalCenter: parent.verticalCenter
-            width: parent.width - 48 - (root.tHasAction ? 118 : 36)
+            width: parent.width - (root.notificationActions.length > 2 ? 300
+              : (root.notificationActions.length === 2 ? 246
+              : (root.notificationActions.length === 1 ? 170 : 88)))
             spacing: 1
             Text {
               width: parent.width
@@ -1089,21 +1488,54 @@ Item {
               text: root.tBody; textFormat: Text.PlainText; elide: Text.ElideRight
               color: root.dim; font.family: Style.font.family; font.pixelSize: 12
             }
+            // A handler, not an anchored MouseArea: a Column cannot lay out a
+            // child that fills it, and Qt then refuses to size the column.
+            TapHandler {
+              onTapped: root.invokeNotification(0)
+            }
           }
           Row {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 6
-            Rectangle {
-              visible: root.tHasAction
-              height: 28; width: actionText.implicitWidth + 22; radius: 14
-              color: actionArea.pressed ? Qt.darker(root.accent, 1.4) : root.accent
-              Text {
-                id: actionText
-                anchors.centerIn: parent
-                text: root.tActionLabel; textFormat: Text.PlainText
-                color: "#000000"; font.family: Style.font.family; font.pixelSize: 12; font.bold: true
+            Repeater {
+              model: root.notificationActions.slice(0, 2)
+              delegate: Rectangle {
+                required property var modelData
+                width: Math.min(76, Math.max(48, actionText.implicitWidth + 18))
+                height: 28; radius: 14
+                color: notificationActionArea.pressed ? Qt.darker(root.accent, 1.4) : root.accent
+                Text {
+                  id: actionText
+                  anchors.centerIn: parent
+                  width: parent.width - 12
+                  horizontalAlignment: Text.AlignHCenter
+                  text: modelData.label; textFormat: Text.PlainText
+                  elide: Text.ElideRight
+                  color: "#000000"; font.family: Style.font.family; font.pixelSize: 10; font.bold: true
+                }
+                MouseArea {
+                  id: notificationActionArea
+                  anchors.fill: parent
+                  onClicked: root.invokeNotification(modelData.index)
+                }
               }
-              MouseArea { id: actionArea; anchors.fill: parent; onClicked: root.invokeNotification() }
+            }
+            Rectangle {
+              visible: root.notificationActions.length > 2
+              width: 48; height: 28; radius: 14
+              color: moreActionsArea.pressed ? root.chip : "transparent"
+              border.width: 1
+              border.color: root.dim
+              Text {
+                anchors.centerIn: parent
+                text: strings.t("notifications.more"); textFormat: Text.PlainText
+                color: root.fg; font.family: Style.font.family; font.pixelSize: 10
+              }
+              MouseArea {
+                id: moreActionsArea
+                anchors.fill: parent
+                onClicked: root.openNotificationActions()
+              }
             }
             Rectangle {
               width: 28; height: 28; radius: 14
@@ -1191,7 +1623,7 @@ Item {
             }
           }
           Column {
-            anchors { left: art.right; leftMargin: 14; right: parent.right; top: parent.top }
+            anchors { left: art.right; leftMargin: 14; right: parent.right; rightMargin: 112; top: parent.top }
             spacing: 2
             Text {
               width: parent.width
@@ -1353,109 +1785,15 @@ Item {
 
         // ================= Hover card, page 1: controls =================
 
-        // Native rows on the same services the bar's own panels use: the
-        // switch or slider acts right here, and the chevron opens that
-        // widget's full panel for the deeper flows (network list, pairing,
-        // the per-app mixer). Panels without a native row stay as chips.
+        // Quick controls: volume and brightness. Battery, Wi-Fi and Bluetooth
+        // are reached from the shortcuts on the first card, so they are not
+        // repeated here.
         Column {
           x: 16; y: 14; width: parent.width - 32
           spacing: 6
           opacity: view.card1 ? 1 : 0
           visible: opacity > 0
           Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
-
-          // Wi-Fi
-          Item {
-            width: parent.width; height: 30
-            Text {
-              x: 0; width: 22
-              anchors.verticalCenter: parent.verticalCenter
-              text: root.connectedWifi ? "󰤨" : "󰤮"; textFormat: Text.PlainText
-              color: root.fg; font.family: Style.font.family; font.pixelSize: 15
-            }
-            Text {
-              x: 26; width: 118
-              anchors.verticalCenter: parent.verticalCenter
-              text: root.wifiLabel; textFormat: Text.PlainText
-              elide: Text.ElideRight
-              color: root.fg; font.family: Style.font.family; font.pixelSize: 12
-            }
-            Ui.ToggleSwitch {
-              anchors { right: parent.right; rightMargin: 30; verticalCenter: parent.verticalCenter }
-              visible: root.wifiTogglable
-              checked: root.wifiTogglable && Networking.wifiEnabled
-              onToggled: Networking.wifiEnabled = !Networking.wifiEnabled
-              foreground: root.fg; accent: root.accent
-              trackHeight: 20
-            }
-            Rectangle {
-              width: 24; height: 24; radius: 12
-              anchors { right: parent.right; verticalCenter: parent.verticalCenter }
-              visible: root.hasBarEntry("omarchy.network")
-              color: wfa.pressed ? root.accent : root.chip
-              Text {
-                anchors.centerIn: parent
-                text: "󰅂"; textFormat: Text.PlainText
-                color: wfa.pressed ? "#000000" : root.fg
-                font.family: Style.font.family; font.pixelSize: 13
-              }
-              MouseArea {
-                id: wfa
-                anchors.fill: parent
-                hoverEnabled: true
-                onEntered: root.showTip("Open Wi-Fi panel", parent)
-                onExited: root.hideTip(parent)
-                onClicked: root.openPanel("omarchy.network")
-              }
-            }
-          }
-
-          // Bluetooth
-          Item {
-            width: parent.width; height: 30
-            Text {
-              x: 0; width: 22
-              anchors.verticalCenter: parent.verticalCenter
-              text: root.btAdapter && root.btAdapter.enabled ? (root.btConnectedName !== "" ? "󰂱" : "󰂯") : "󰂲"
-              textFormat: Text.PlainText
-              color: root.fg; font.family: Style.font.family; font.pixelSize: 15
-            }
-            Text {
-              x: 26; width: 118
-              anchors.verticalCenter: parent.verticalCenter
-              text: root.btLabel; textFormat: Text.PlainText
-              elide: Text.ElideRight
-              color: root.fg; font.family: Style.font.family; font.pixelSize: 12
-            }
-            Ui.ToggleSwitch {
-              anchors { right: parent.right; rightMargin: 30; verticalCenter: parent.verticalCenter }
-              visible: root.btAdapter !== null
-              checked: root.btAdapter !== null && root.btAdapter.enabled
-              onToggled: if (root.btAdapter) root.btAdapter.enabled = !root.btAdapter.enabled
-              foreground: root.fg; accent: root.accent
-              trackHeight: 20
-            }
-            Rectangle {
-              width: 24; height: 24; radius: 12
-              anchors { right: parent.right; verticalCenter: parent.verticalCenter }
-              visible: root.hasBarEntry("omarchy.bluetooth")
-              color: bfa.pressed ? root.accent : root.chip
-              Text {
-                anchors.centerIn: parent
-                text: "󰅂"; textFormat: Text.PlainText
-                color: bfa.pressed ? "#000000" : root.fg
-                font.family: Style.font.family; font.pixelSize: 13
-              }
-              MouseArea {
-                id: bfa
-                anchors.fill: parent
-                hoverEnabled: true
-                onEntered: root.showTip("Open Bluetooth panel", parent)
-                onExited: root.hideTip(parent)
-                onClicked: root.openPanel("omarchy.bluetooth")
-              }
-            }
-          }
 
           // Volume: drag to set, click the glyph or right-click the track to mute
           Item {
@@ -1467,6 +1805,13 @@ Item {
               color: root.muted ? root.dim : root.fg
               font.family: Style.font.family; font.pixelSize: 15
               MouseArea { anchors.fill: parent; onClicked: root.toggleMute() }
+            }
+            Text {
+              x: 30; width: 108
+              anchors.verticalCenter: parent.verticalCenter
+              text: "Output"; textFormat: Text.PlainText
+              elide: Text.ElideRight
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 12
             }
             Ui.PanelSlider {
               x: 152; width: parent.width - 220
@@ -1506,6 +1851,70 @@ Item {
             }
           }
 
+          // Microphone: the capture source's level and mute. This is separate
+          // from the privacy glyph that says an app is recording.
+          Item {
+            visible: root.source !== null
+            width: parent.width; height: visible ? 30 : 0
+            Text {
+              x: 0; width: 22
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.micMuted ? "󰍭" : "󰍬"; textFormat: Text.PlainText
+              color: root.micMuted ? root.dim : root.fg
+              font.family: Style.font.family; font.pixelSize: 15
+              MouseArea {
+                anchors.fill: parent
+                hoverEnabled: true
+                onEntered: root.showTip(root.micMuted ? "Unmute microphone" : "Mute microphone", parent)
+                onExited: root.hideTip(parent)
+                onClicked: root.toggleMicMute()
+              }
+            }
+            Text {
+              x: 30; width: 108
+              anchors.verticalCenter: parent.verticalCenter
+              text: "Microphone"; textFormat: Text.PlainText
+              elide: Text.ElideRight
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 12
+            }
+            Ui.PanelSlider {
+              x: 152; width: parent.width - 220
+              anchors.verticalCenter: parent.verticalCenter
+              value: Math.max(0, root.micVol)
+              fillColor: root.fg; knobColor: root.fg; trackColor: root.chip
+              onMoved: function(v) { if (root.source && root.source.audio) root.source.audio.volume = v }
+              onRightClicked: root.toggleMicMute()
+            }
+            Text {
+              width: 40; horizontalAlignment: Text.AlignRight
+              anchors { right: parent.right; rightMargin: 30; verticalCenter: parent.verticalCenter }
+              text: root.micMuted ? "Muted" : Math.round(Math.max(0, root.micVol) * 100) + "%"
+              textFormat: Text.PlainText
+              color: root.micMuted ? root.dim : root.fg
+              font.family: Style.font.family; font.pixelSize: 12
+            }
+            Rectangle {
+              width: 24; height: 24; radius: 12
+              anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+              visible: root.hasBarEntry("omarchy.audio")
+              color: micfa.pressed ? root.accent : root.chip
+              Text {
+                anchors.centerIn: parent
+                text: "󰅂"; textFormat: Text.PlainText
+                color: micfa.pressed ? "#000000" : root.fg
+                font.family: Style.font.family; font.pixelSize: 13
+              }
+              MouseArea {
+                id: micfa
+                anchors.fill: parent
+                hoverEnabled: true
+                onEntered: root.showTip("Open audio panel", parent)
+                onExited: root.hideTip(parent)
+                onClicked: root.openPanel("omarchy.audio")
+              }
+            }
+          }
+
           // Brightness: written on release, since the CLI races the driver
           Item {
             visible: root.brightnessAvailable
@@ -1515,6 +1924,13 @@ Item {
               anchors.verticalCenter: parent.verticalCenter
               text: "󰃠"; textFormat: Text.PlainText
               color: root.fg; font.family: Style.font.family; font.pixelSize: 15
+            }
+            Text {
+              x: 30; width: 108
+              anchors.verticalCenter: parent.verticalCenter
+              text: "Display"; textFormat: Text.PlainText
+              elide: Text.ElideRight
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 12
             }
             Ui.PanelSlider {
               x: 152; width: parent.width - 220
@@ -1770,7 +2186,362 @@ Item {
           }
         }
 
-        // ================= Hover card, page 2: lyrics =================
+        // One hidden settings menu, opened by the Island's battery, Wi-Fi or
+        // Bluetooth controls. It is deliberately outside the page carousel:
+        // each icon opens its own section, and the close button or a click on
+        // the same icon folds it away again.
+        Item {
+          x: 0; y: 0; width: parent.width; height: parent.height
+          opacity: root.settingsMenuOpen ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
+
+          // Header: icon · title/status on the left, the live reading or
+          // radio switch and the close button pinned to the right edge.
+          Item {
+            x: 18; y: 14; width: parent.width - 36; height: 34
+
+            Text {
+              id: settingsGlyphText
+              anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+              text: root.settingsGlyph; textFormat: Text.PlainText
+              color: root.fg; font.family: Style.font.family; font.pixelSize: 23
+            }
+            Row {
+              id: settingsHeaderActions
+              anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+              spacing: 10
+              Text {
+                visible: root.settingsFocus === "battery"
+                text: root.batteryPresent ? Commons.I18n.formatNumber(Math.round(root.batteryFraction * 100)) + "%" : "—"
+                textFormat: Text.PlainText
+                color: root.fg; font.family: Style.font.family; font.pixelSize: 22; font.bold: true
+                anchors.verticalCenter: parent.verticalCenter
+              }
+              Ui.ToggleSwitch {
+                visible: root.settingsFocus === "wifi" ? root.wifiTogglable
+                  : (root.settingsFocus === "bluetooth" && root.btAdapter !== null)
+                anchors.verticalCenter: parent.verticalCenter
+                checked: root.settingsFocus === "wifi"
+                  ? (root.wifiTogglable && Networking.wifiEnabled)
+                  : (root.btAdapter !== null && root.btAdapter.enabled)
+                onToggled: {
+                  if (root.settingsFocus === "wifi") root.toggleWifiRadio()
+                  else if (root.settingsFocus === "bluetooth") root.toggleBluetoothRadio()
+                }
+                foreground: root.fg; accent: root.accent
+                trackHeight: 20
+              }
+              Rectangle {
+                width: 24; height: 24; radius: 12
+                anchors.verticalCenter: parent.verticalCenter
+                color: closeSettingsArea.pressed ? root.chip : "transparent"
+                Text {
+                  anchors.centerIn: parent
+                  text: "󰅖"; textFormat: Text.PlainText
+                  color: root.dim; font.family: Style.font.family; font.pixelSize: 13
+                }
+                MouseArea {
+                  id: closeSettingsArea
+                  anchors.fill: parent
+                  onClicked: root.closeSettingsMenu()
+                }
+              }
+            }
+            Column {
+              anchors {
+                left: settingsGlyphText.right; leftMargin: 10
+                right: settingsHeaderActions.left; rightMargin: 12
+                verticalCenter: parent.verticalCenter
+              }
+              spacing: 2
+              Text {
+                width: parent.width
+                text: root.settingsTitle; textFormat: Text.PlainText
+                elide: Text.ElideRight
+                color: root.fg; font.family: Style.font.family; font.pixelSize: 13; font.bold: true
+              }
+              Text {
+                width: parent.width
+                text: root.settingsStatus
+                textFormat: Text.PlainText; elide: Text.ElideRight
+                color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+              }
+            }
+          }
+
+          // ---- Battery section: level, three readings, a quiet 24-hour chart
+          //      and the power profiles. One number per idea, generous gaps.
+          Rectangle {
+            visible: root.settingsFocus === "battery"
+            x: 18; y: 56; width: parent.width - 36; height: 6; radius: 3
+            color: root.chip
+            Rectangle {
+              width: parent.width * root.batteryFraction; height: parent.height; radius: 3
+              color: root.batteryFraction <= 0.15 ? root.urgent : root.accent
+              Behavior on width { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
+            }
+          }
+
+          Row {
+            visible: root.settingsFocus === "battery"
+            x: 18; y: 74; width: parent.width - 36; height: 26
+            spacing: 12
+            Repeater {
+              model: [
+                { label: strings.t("battery.size"), value: root.batteryReading("size") || "—" },
+                { label: strings.t("battery.health"), value: root.batteryReading("health") || "—" },
+                { label: UPower.onBattery ? strings.t("battery.timeLeft") : strings.t("battery.timeToFull"), value: root.batteryReading("time") || "—" }
+              ]
+              delegate: Column {
+                required property var modelData
+                width: (parent.width - 24) / 3
+                spacing: 3
+                Text {
+                  width: parent.width; text: modelData.label; textFormat: Text.PlainText
+                  color: root.dim; font.family: Style.font.family; font.pixelSize: 9
+                  elide: Text.ElideRight
+                }
+                Text {
+                  width: parent.width; text: modelData.value; textFormat: Text.PlainText
+                  color: root.fg; font.family: Style.font.family; font.pixelSize: 12
+                  elide: Text.ElideRight
+                }
+              }
+            }
+          }
+
+          Item {
+            visible: root.settingsFocus === "battery"
+            x: 18; y: 108; width: parent.width - 36; height: 12
+            Text {
+              anchors.verticalCenter: parent.verticalCenter
+              text: strings.t("battery.history").toUpperCase(); textFormat: Text.PlainText
+              color: root.dim; font.family: Style.font.family; font.pixelSize: 8
+            }
+            Text {
+              anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+              text: strings.t("battery.usage24h")
+                .arg(Commons.I18n.formatNumber(Math.floor(root.batteryHistory.screen / 3600)))
+                .arg(Commons.I18n.formatNumber(Math.floor((root.batteryHistory.screen % 3600) / 60)))
+                .arg(Commons.I18n.formatNumber(Math.round(root.batteryHistory.used)))
+              textFormat: Text.PlainText
+              color: root.dim; font.family: Style.font.family; font.pixelSize: 9
+            }
+          }
+
+          Item {
+            visible: root.settingsFocus === "battery"
+            x: 18; y: 124; width: parent.width - 36; height: 50
+            Rectangle {
+              anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+              height: 1
+              color: root.dim; opacity: 0.18
+            }
+            Row {
+              id: batteryChartRow
+              anchors.fill: parent
+              spacing: 2
+              Repeater {
+                model: root.batteryHistory.columns
+                delegate: Item {
+                  required property var modelData
+                  width: (batteryChartRow.width - 46) / 24
+                  height: batteryChartRow.height
+                  Rectangle {
+                    visible: modelData.level >= 0
+                    anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+                    height: modelData.level >= 0 ? Math.max(2, parent.height * modelData.level / 100) : 0
+                    radius: 1
+                    color: root.fg; opacity: 0.85
+                  }
+                }
+              }
+            }
+          }
+
+          Text {
+            visible: root.settingsFocus === "battery"
+            x: 18; y: 184
+            text: strings.t("battery.powerProfile").toUpperCase(); textFormat: Text.PlainText
+            color: root.dim; font.family: Style.font.family; font.pixelSize: 8
+          }
+          Row {
+            visible: root.settingsFocus === "battery"
+            x: 18; y: 196; width: parent.width - 36; height: 20
+            spacing: 6
+            Repeater {
+              model: root.powerProfiles
+              delegate: Rectangle {
+                required property string modelData
+                width: (parent.width - 12) / Math.max(1, root.powerProfiles.length)
+                height: 20
+                radius: 3
+                color: root.activePowerProfile === modelData ? root.chip : "transparent"
+                border.width: 1
+                border.color: root.activePowerProfile === modelData ? root.dim : Qt.rgba(root.dim.r, root.dim.g, root.dim.b, 0.55)
+                Text {
+                  anchors.centerIn: parent
+                  text: modelData === "power-saver" ? strings.t("battery.profilePowerSaver")
+                    : (modelData === "balanced" ? strings.t("battery.profileBalanced")
+                    : (modelData === "performance" ? strings.t("battery.profilePerformance")
+                    : modelData.charAt(0).toUpperCase() + modelData.slice(1)))
+                  textFormat: Text.PlainText
+                  color: root.fg; font.family: Style.font.family; font.pixelSize: 9
+                }
+                MouseArea {
+                  anchors.fill: parent
+                  onClicked: root.setPowerProfile(modelData)
+                }
+              }
+            }
+          }
+
+          // ---- Wi-Fi section: nearby and saved networks, connected first.
+          Column {
+            visible: root.settingsFocus === "wifi"
+            x: 18; y: 54; width: parent.width - 36
+            spacing: 2
+            Item {
+              width: parent.width; height: 16
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: strings.t("wifi.networks"); textFormat: Text.PlainText
+                color: root.dim; font.family: Style.font.family; font.pixelSize: 9
+              }
+              Text {
+                anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                text: root.wifiNetworkRows.length > 0
+                  ? strings.t("wifi.available").arg(root.wifiNetworkRows.length) : ""
+                textFormat: Text.PlainText
+                color: root.dim; font.family: Style.font.family; font.pixelSize: 9
+              }
+            }
+            Repeater {
+              model: root.wifiNetworkRows
+              delegate: Rectangle {
+                required property var modelData
+                width: parent.width; height: 25; radius: 6
+                color: wifiRowMouse.containsMouse ? root.chip
+                  : (modelData.connected ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06) : "transparent")
+                Text {
+                  x: 6; width: 18
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.wifiSignalGlyph(modelData.signal); textFormat: Text.PlainText
+                  color: modelData.connected ? root.fg : root.dim
+                  font.family: Style.font.family; font.pixelSize: 13
+                }
+                Text {
+                  x: 30; width: parent.width - 128
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: modelData.ssid; textFormat: Text.PlainText
+                  elide: Text.ElideRight
+                  color: modelData.connected ? root.fg : root.dim
+                  font.family: Style.font.family; font.pixelSize: 11
+                }
+                Text {
+                  anchors { right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
+                  text: modelData.connected ? strings.t("wifi.connected")
+                    : (modelData.known ? strings.t("wifi.saved")
+                    : (modelData.secured ? "󰌾" : ""))
+                  textFormat: Text.PlainText
+                  color: root.dim; font.family: Style.font.family; font.pixelSize: 9
+                }
+                MouseArea {
+                  id: wifiRowMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  onClicked: root.pressWifiRow(modelData)
+                }
+              }
+            }
+            Text {
+              width: parent.width
+              visible: root.wifiNetworkRows.length === 0
+              text: !root.wifiTogglable ? strings.t("wifi.unavailable")
+                : !Networking.wifiEnabled ? strings.t("wifi.turnOnToScan")
+                : strings.t("wifi.none")
+              textFormat: Text.PlainText; wrapMode: Text.WordWrap
+              color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+            }
+          }
+
+          // ---- Bluetooth section: connected, paired and discovered devices.
+          Column {
+            visible: root.settingsFocus === "bluetooth"
+            x: 18; y: 54; width: parent.width - 36
+            spacing: 2
+            Item {
+              width: parent.width; height: 16
+              Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.btAdapter && root.btAdapter.discovering
+                  ? strings.t("bluetooth.scanning") : strings.t("bluetooth.paired")
+                textFormat: Text.PlainText
+                color: root.dim; font.family: Style.font.family; font.pixelSize: 9
+              }
+              Text {
+                anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                text: root.bluetoothRows.length > 0
+                  ? strings.t("bluetooth.available").arg(root.bluetoothRows.length) : ""
+                textFormat: Text.PlainText
+                color: root.dim; font.family: Style.font.family; font.pixelSize: 9
+              }
+            }
+            Repeater {
+              model: root.bluetoothRows
+              delegate: Rectangle {
+                required property var modelData
+                width: parent.width; height: 25; radius: 6
+                color: btRowMouse.containsMouse ? root.chip
+                  : (modelData.connected ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06) : "transparent")
+                Text {
+                  x: 6; width: 18
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: modelData.connected ? "󰂱" : "󰂯"; textFormat: Text.PlainText
+                  color: modelData.connected ? root.fg : root.dim
+                  font.family: Style.font.family; font.pixelSize: 13
+                }
+                Text {
+                  x: 30; width: parent.width - 128
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: modelData.name; textFormat: Text.PlainText
+                  elide: Text.ElideRight
+                  color: modelData.connected ? root.fg : root.dim
+                  font.family: Style.font.family; font.pixelSize: 11
+                }
+                Text {
+                  anchors { right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
+                  text: modelData.connected
+                    ? (modelData.battery >= 0
+                      ? Commons.I18n.formatNumber(Math.round(modelData.battery * 100)) + "%"
+                      : strings.t("bluetooth.connected"))
+                    : (modelData.known ? strings.t("bluetooth.saved") : strings.t("bluetooth.availableOne"))
+                  textFormat: Text.PlainText
+                  color: root.dim; font.family: Style.font.family; font.pixelSize: 9
+                }
+                MouseArea {
+                  id: btRowMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  onClicked: root.pressBluetoothRow(modelData)
+                }
+              }
+            }
+            Text {
+              width: parent.width
+              visible: root.bluetoothRows.length === 0
+              text: !root.btAdapter ? strings.t("bluetooth.noAdapter")
+                : !root.btAdapter.enabled ? strings.t("bluetooth.turnOnToScan")
+                : strings.t("bluetooth.none")
+              textFormat: Text.PlainText; wrapMode: Text.WordWrap
+              color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+            }
+          }
+        }
+
+
+        // ================= Hover card, page 3: lyrics =================
 
         Item {
           x: 0; y: 0; width: parent.width; height: parent.height
@@ -1849,7 +2620,7 @@ Item {
         Row {
           anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 7 }
           spacing: 6
-          opacity: root.takeover === "" && root.expanded ? 1 : 0
+          opacity: root.takeover === "" && root.expanded && !root.settingsMenuOpen ? 1 : 0
           visible: opacity > 0
           Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
           Repeater {
@@ -1866,6 +2637,78 @@ Item {
                 onExited: root.hideTip(parent)
                 onClicked: root.page = index
               }
+            }
+          }
+        }
+
+        // Shortcuts are part of the Island surface, not the bar. They sit in
+        // the top-right corner of the card so the controls stay one click away
+        // even though the idle pill itself shows only the time.
+        Row {
+          id: settingsShortcutButtons
+          x: parent.width - width - 16
+          y: 14
+          width: 110; height: 24
+          spacing: 4
+          z: 10
+          visible: root.takeover === "" && root.expanded && !root.settingsMenuOpen && root.page === 0
+
+          Rectangle {
+            width: 54; height: 24; radius: 12; color: root.chip
+            Row {
+              anchors.centerIn: parent
+              spacing: 3
+              Text {
+                text: root.batteryPresent ? root.batteryGlyph : "󰂑"; textFormat: Text.PlainText
+                color: root.batteryFraction <= 0.15 ? root.urgent : root.fg
+                font.family: Style.font.family; font.pixelSize: 14
+                anchors.verticalCenter: parent.verticalCenter
+              }
+              Text {
+                visible: root.batteryPresent
+                text: Commons.I18n.formatNumber(Math.round(root.batteryFraction * 100)) + "%"
+                textFormat: Text.PlainText
+                color: root.fg; font.family: Style.font.family; font.pixelSize: 10
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+            MouseArea {
+              anchors.fill: parent; hoverEnabled: true
+              onEntered: root.showTip(strings.t("battery.title") + " settings", parent)
+              onExited: root.hideTip(parent)
+              onClicked: root.toggleSettingsMenu("battery")
+            }
+          }
+          Rectangle {
+            width: 24; height: 24; radius: 12; color: root.chip
+            Text {
+              anchors.centerIn: parent
+              text: root.connectedWifi ? "󰤨" : (Networking.wifiEnabled ? "󰤭" : "󰤮")
+              textFormat: Text.PlainText
+              color: root.connectedWifi ? root.fg : root.dim
+              font.family: Style.font.family; font.pixelSize: 14
+            }
+            MouseArea {
+              anchors.fill: parent; hoverEnabled: true
+              onEntered: root.showTip("Wi-Fi settings", parent)
+              onExited: root.hideTip(parent)
+              onClicked: root.toggleSettingsMenu("wifi")
+            }
+          }
+          Rectangle {
+            width: 24; height: 24; radius: 12; color: root.chip
+            Text {
+              anchors.centerIn: parent
+              text: root.btConnectedName !== "" ? "󰂱" : (root.btAdapter && root.btAdapter.enabled ? "󰂯" : "󰂲")
+              textFormat: Text.PlainText
+              color: root.btAdapter && root.btAdapter.enabled ? root.fg : root.dim
+              font.family: Style.font.family; font.pixelSize: 14
+            }
+            MouseArea {
+              anchors.fill: parent; hoverEnabled: true
+              onEntered: root.showTip("Bluetooth settings", parent)
+              onExited: root.hideTip(parent)
+              onClicked: root.toggleSettingsMenu("bluetooth")
             }
           }
         }

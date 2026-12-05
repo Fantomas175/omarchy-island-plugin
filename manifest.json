@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "maestro.island",
   "name": "Island",
-  "version": "1.6.0",
+  "version": "1.11.0",
   "author": "Ezz El Dine Ayman",
-  "description": "Dynamic Island style pill: clock that expands into media controls, native Wi-Fi/Bluetooth/volume/brightness controls, notifications, takeovers, panel shortcuts and live lyrics. Auto-hides into the top edge, coming back for takeovers, the empty desktop, screenshots and media.",
+  "description": "Dynamic Island style pill with a clock and media idle state and hidden Battery, Wi-Fi and Bluetooth menus built from Omarchy's live services, plus actionable notifications and live lyrics.",
   "kinds": [
     "service"
   ],

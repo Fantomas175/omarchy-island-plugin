@@ -1,8 +1,8 @@
 # Island (maintained fork)
 
 A Dynamic Island style pill for the Omarchy shell. It floats just below the
-top edge, idles as a small capsule showing the clock, and expands on hover or
-click. When idle it tucks itself up into the edge (3px sliver) so it stays out
+top edge, idles as a small capsule showing the clock, the playing track's
+pulse and title, and the active status glyphs, and expands on hover or click. When idle it tucks itself up into the edge (3px sliver) so it stays out
 of the way; it slides back down on its own for takeovers, an empty desktop,
 a fresh screenshot, media and a hovering cursor.
 
@@ -21,18 +21,52 @@ a fresh screenshot, media and a hovering cursor.
 
 ## What this fork changes
 
-- The notch became a floating pill with panel controls: native Wi-Fi,
-  Bluetooth, volume and brightness rows, plus chevrons that open the bar's
-  own panels without touching the bar.
+- The notch became a floating pill with battery, Wi-Fi and Bluetooth quick
+  controls. The idle pill keeps its clock, media pulse/title and status glyphs,
+  but no longer shows the battery, Wi-Fi or Bluetooth icons; hovering opens the
+  card, whose top-right shortcuts lead to the hidden per-service menus.
+- Clicking the battery, Wi-Fi or Bluetooth icon opens its own menu inside the
+  Island, built from Omarchy's own live services: battery percentage, health,
+  24-hour history and power profiles; nearby/saved Wi-Fi networks with a radio
+  switch; paired and discovered Bluetooth devices with a radio switch and
+  on-demand scanning. These menus are not part of the page carousel.
+- Notification takeovers resolve a safe themed app icon, show up to two
+  sender actions, open the default action from the notification text, and
+  dismiss only that notification instead of clearing the whole queue.
 - Auto-hide: the pill tucks into the top edge when idle and comes back for
   takeovers, the empty desktop, screenshots, media and hover.
-- Live lyrics: a fourth card synced to the track, looked up on LRCLIB.
+- Live lyrics: an optional fourth card synced to the track, looked up on LRCLIB.
 - Two-finger horizontal swipes and horizontal wheel scroll turn pages.
 - The pill no longer tucks away while you are using it: panels opened from
   the controls card hold it down, the hover zone extends past the bottom
   edge of the card, and losing the hover gets a 700ms grace before the tuck
   (page switches shrink the card under a parked cursor; the old 250ms folded
   it before the cursor could follow).
+
+## Hidden menus
+
+Hover the Island and click the battery, Wi-Fi or Bluetooth shortcut in the
+top-right corner of the first card. Each icon opens its own section of the
+card: battery details and power profiles, the nearby Wi-Fi network list, or the
+Bluetooth device list. The controls card keeps only the output, microphone and
+display sliders, so those three controls are not repeated there. Press Escape
+or the close button to return to the main card. The stock power, network and
+Bluetooth bar widgets are not needed for these controls. Notification history
+remains owned by Omarchy's notification service.
+
+### Keyboard shortcuts
+
+Omarchy's stock panel shortcuts can open these menus instead. Add the rebinds
+to `~/.config/hypr/bindings.lua` and reload Hyprland:
+
+```lua
+o.rebind("SUPER + CTRL + P", "Battery", "omarchy-shell maestro.island menu battery")
+o.rebind("SUPER + CTRL + N", "Wi-Fi", "omarchy-shell maestro.island menu wifi")
+o.rebind("SUPER + CTRL + B", "Bluetooth", "omarchy-shell maestro.island menu bluetooth")
+```
+
+The menu opens without moving the mouse (the pill slides down for it), Escape
+folds it away, and pressing the same shortcut again toggles it closed.
 
 ## Install
 
@@ -87,7 +121,7 @@ The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edi
 |-----|---------|---------|
 | `opacity` | `0.7` | Pill background opacity, 0.3 to 1. Also adjustable with the Opacity slider on the pill's second card (hover the pill and swipe or click the page dots); the slider saves here. |
 | `autoHide` | `true` | Tuck the pill up into the top edge when idle, leaving a 3px sliver, so it does not cover app content. It comes back on its own for a hover on the sliver, any takeover, an empty desktop (the home page has no windows to cover), a new screenshot in `~/Pictures/Screenshots` (or `OMARCHY_SCREENSHOT_DIR`), media starting and track changes. It stays down while you are using it: a panel opened from the controls card holds it open, and a lost hover gets a 700ms grace before the tuck. Set to `false` to keep the pill always visible. |
-| `lyrics` | `false` | Live lyrics on a third card, highlighted in time with the track; tap a line to seek. Looks each track up on `https://lrclib.net` once while it plays, using the player's track metadata. |
+| `lyrics` | `false` | Live lyrics on a fourth card, highlighted in time with the track; tap a line to seek. Looks each track up on `https://lrclib.net` once while it plays, using the player's track metadata. |
 | `weather` | `false` | Show the current temperature. Fetches `https://wttr.in/?format=%t` every 30 minutes; your IP is visible to that service. |
 | `clocks` | `[]` | Up to 3 world clocks. `tz` is an IANA timezone name. |
 
@@ -97,13 +131,15 @@ No network access unless `weather` or `lyrics` is `true`. Weather hits
 `https://wttr.in`; lyrics lookups send the current track's metadata to
 `https://lrclib.net`, once per track. The status script runs local
 commands only (`pactl`, `fuser`, `omarchy ...`) to read mic, camera, recording,
-reminder and toggle state.
+reminder and toggle state. Battery history is read from Omarchy's local
+`~/.local/state/omarchy/battery/usage.json` file.
 
 ## Validation
 
 ```sh
 omarchy plugin validate .
-/usr/lib/qt6/bin/qmllint -I /usr/share/omarchy/shell Main.qml
+/usr/lib/qt6/bin/qmllint -I /usr/share/omarchy/shell Main.qml BatteryModel.js
+node --test tests/battery-model.test.js
 ```
 
 ## License
