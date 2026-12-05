@@ -5,6 +5,7 @@
   "battery.fullyCharged": "Fully charged",
   "battery.discharging": "Discharging",
   "battery.charging": "Charging",
+  "battery.onBattery": "On battery",
   "battery.size": "Battery size",
   "battery.health": "Battery health",
   "battery.timeLeft": "Time left",

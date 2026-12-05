@@ -197,7 +197,8 @@ Item {
     stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.handleSearchLyrics(text) }
   }
 
-  // ---- Takeover state. "" means idle; otherwise notif | volume | brightness | workspace | caps.
+  // ---- Takeover state. "" means idle; otherwise notif | volume | brightness |
+  //      workspace | caps | charging | unplugged.
   property string takeover: ""
   property string tIcon: ""
   property string tAppName: ""
@@ -636,6 +637,21 @@ Item {
       root.toggleSettingsMenu(s)
       return root.settingsMenuOpen ? root.settingsFocus : "closed"
     }
+    // `preview charging|unplugged` plays the power arrival without waiting for
+    // a real plug, for scripts and screenshots.
+    function preview(kind: string): string {
+      var k = String(kind || "")
+      if (k === "charging" || k === "plug") {
+        root.playChargingArrival()
+        return root.takeover === "charging" ? "ok" : "suppressed"
+      }
+      if (k === "unplugged" || k === "battery") {
+        root.chargeFill = root.batteryFraction
+        root.showTakeover("unplugged", "", strings.t("battery.onBattery"), "", root.batteryFraction, 2400)
+        return root.takeover === "unplugged" ? "ok" : "suppressed"
+      }
+      return "invalid"
+    }
     function scroll(dir: string): string { root.scrollVolume(dir === "up" ? 1 : -1); return "ok" }
     // `panel wifi` (or the raw widget id, omarchy.network) opens that bar panel.
     function panel(name: string): string {
@@ -986,6 +1002,75 @@ Item {
     if (batteryDevice.state === UPowerDeviceState.FullyCharged) return strings.t("battery.fullyCharged")
     return UPower.onBattery ? strings.t("battery.discharging") : strings.t("battery.charging")
   }
+
+  // ---- Charger arrival. UPower flips `onBattery` the moment the barrel/USB-C
+  //      plug seats, which is the event the bar's own power widget does not
+  //      announce. Give it a small green arrival animation instead.
+  readonly property bool acOnline: !UPower.onBattery
+  property bool powerReady: false
+  property bool lastAcOnline: false
+  property real chargeFill: 0
+  property real chargePop: 1
+  property real chargeSheen: 0
+  // Let UPower settle after login before treating a change as a real plug
+  // event; otherwise a machine that boots on AC would announce itself.
+  Timer {
+    interval: 2000; running: true
+    onTriggered: { root.lastAcOnline = root.acOnline; root.powerReady = true }
+  }
+  NumberAnimation {
+    id: chargeFillAnim
+    target: root; property: "chargeFill"
+    from: 0; to: root.batteryFraction
+    duration: 1000; easing.type: Easing.OutCubic
+  }
+  NumberAnimation {
+    id: chargePopAnim
+    target: root; property: "chargePop"
+    from: 0.4; to: 1
+    duration: 560; easing.type: Easing.OutBack
+  }
+  SequentialAnimation {
+    id: chargeSheenAnim
+    loops: 2
+    NumberAnimation {
+      target: root; property: "chargeSheen"
+      from: 0; to: 1; duration: 850; easing.type: Easing.InOutQuad
+    }
+    PauseAnimation { duration: 220 }
+  }
+  readonly property string chargeTitle: batteryDevice && batteryDevice.state === UPowerDeviceState.FullyCharged
+    ? strings.t("battery.fullyCharged") : strings.t("battery.charging")
+  readonly property string powerSubtitle: {
+    var pct = Math.round(root.batteryFraction * 100) + "%"
+    var reading = root.batteryReading("time")
+    return reading && reading !== "—" ? pct + " · " + reading : pct
+  }
+  function playChargingArrival() {
+    var ms = batteryDevice && batteryDevice.state === UPowerDeviceState.FullyCharged ? 3200 : 4200
+    showTakeover("charging", "", chargeTitle, "", batteryFraction, ms)
+    // showTakeover declines while the pointer or a menu owns the pill; only
+    // play the fill/bolt/sheen when the arrival takeover actually took.
+    if (takeover !== "charging") return
+    chargeFill = 0
+    chargePop = 0.45
+    chargeSheen = 0
+    chargeFillAnim.restart()
+    chargePopAnim.restart()
+    chargeSheenAnim.restart()
+  }
+  onAcOnlineChanged: {
+    if (!powerReady || !batteryPresent) return
+    if (acOnline === lastAcOnline) return
+    lastAcOnline = acOnline
+    refreshBattery()
+    if (acOnline) playChargingArrival()
+    else {
+      chargeFill = batteryFraction
+      showTakeover("unplugged", "", strings.t("battery.onBattery"), "", batteryFraction, 2400)
+    }
+  }
+
   property var batteryInfo: ({})
   property var batteryUsage: ({})
   property var batteryHistory: ({ columns: [], screen: 0, used: 0 })
@@ -1100,6 +1185,8 @@ Item {
   readonly property color glowColor: {
     if (takeover === "notif") return accent
     if (takeover === "caps") return accent
+    if (takeover === "charging") return green
+    if (takeover === "unplugged") return orange
     if (takeover === "volume" || takeover === "brightness") return fg
     if (takeover === "workspace") return accent
     if (stRec) return urgent
@@ -1108,7 +1195,8 @@ Item {
     if (playing) return accent
     return "transparent"
   }
-  readonly property real glowStrength: takeover !== "" ? 0.55 : (glowColor.a > 0 ? 0.28 : 0)
+  readonly property real glowStrength: takeover === "unplugged" ? 0.32
+    : (takeover !== "" ? 0.55 : (glowColor.a > 0 ? 0.28 : 0))
 
   // ---- Geometry. The island is a floating pill: a capsule a few pixels below
   //      the screen edge that grows downward when it has something to say.
@@ -1196,6 +1284,7 @@ Item {
     if (takeover === "notif") return notificationActions.length > 1 ? 460
       : (notificationActions.length > 0 ? 420 : 380)
     if (takeover === "volume" || takeover === "brightness") return 260
+    if (takeover === "charging" || takeover === "unplugged") return 284
     if (takeover === "workspace") return 130
     if (takeover === "caps") return 200
     if (expanded) return maxCardW
@@ -1204,6 +1293,7 @@ Item {
   readonly property real targetH: {
     if (takeover === "notif") return 64
     if (takeover === "volume" || takeover === "brightness") return 48
+    if (takeover === "charging" || takeover === "unplugged") return 58
     if (takeover === "workspace" || takeover === "caps") return 44
     if (settingsMenuOpen) return maxCardH
     if (expanded) return page === 0 ? (hasMedia ? 188 : 140)
@@ -1613,6 +1703,116 @@ Item {
             color: root.fg; font.family: Style.font.family
             font.pixelSize: root.takeover === "caps" ? 15 : 22; font.bold: true
             anchors.verticalCenter: parent.verticalCenter
+          }
+        }
+
+        // ---- Charger arrival: the battery fills green, a bolt pops in and a
+        //      light sweeps across it, so plugging in is announced even though
+        //      the bar's own power widget stays silent.
+        Item {
+          anchors.fill: parent
+          opacity: root.takeover === "charging" || root.takeover === "unplugged" ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(140) } }
+
+          Row {
+            anchors.centerIn: parent
+            spacing: 14
+            scale: root.takeover === "charging" ? 1 : 0.94
+            Behavior on scale { SpringAnimation { spring: 4.4; damping: 0.45; epsilon: 0.01 } }
+
+            // Battery outline with a fill that rises to the current level.
+            Item {
+              width: 66; height: 32
+              anchors.verticalCenter: parent.verticalCenter
+
+              Rectangle {
+                x: 62; y: 9; width: 4; height: 14; radius: 2
+                color: root.takeover === "charging" ? root.green : root.dim
+              }
+
+              // A soft green bloom, breathing while it charges.
+              Rectangle {
+                anchors.centerIn: battBody
+                width: 74; height: 42; radius: 21
+                color: Qt.rgba(root.green.r, root.green.g, root.green.b, 0.16)
+                visible: root.takeover === "charging"
+                SequentialAnimation on scale {
+                  running: root.takeover === "charging"
+                  loops: Animation.Infinite
+                  NumberAnimation { to: 1.12; duration: 1100; easing.type: Easing.InOutSine }
+                  NumberAnimation { to: 1.0; duration: 1100; easing.type: Easing.InOutSine }
+                }
+              }
+
+              Rectangle {
+                id: battBody
+                width: 62; height: 32; radius: 9
+                color: "transparent"
+                border.width: 2
+                border.color: root.takeover === "charging" ? root.green : root.dim
+              }
+
+              Rectangle {
+                id: battClip
+                x: 3; y: 3; width: 56; height: 26; radius: 6
+                color: "transparent"
+                clip: true
+
+                Rectangle {
+                  height: parent.height; radius: 4
+                  width: parent.width * root.chargeFill
+                  color: root.takeover === "charging" ? root.green : root.orange
+
+                  Rectangle {
+                    visible: root.takeover === "charging"
+                    width: 18; height: parent.height; radius: 4
+                    x: root.chargeSheen * (battClip.width + 18) - 18
+                    color: Qt.rgba(1, 1, 1, 0.20)
+                  }
+                }
+              }
+
+              Canvas {
+                visible: root.takeover === "charging"
+                width: 18; height: 22
+                anchors.centerIn: battBody
+                scale: root.chargePop
+                onPaint: {
+                  var ctx = getContext("2d")
+                  ctx.reset()
+                  ctx.beginPath()
+                  ctx.moveTo(11, 0)
+                  ctx.lineTo(2, 12)
+                  ctx.lineTo(8, 12)
+                  ctx.lineTo(6, 22)
+                  ctx.lineTo(16, 9)
+                  ctx.lineTo(10, 9)
+                  ctx.closePath()
+                  ctx.fillStyle = "#ffffff"
+                  ctx.fill()
+                }
+              }
+            }
+
+            Column {
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: 1
+              Text {
+                text: root.takeover === "charging" ? root.chargeTitle : strings.t("battery.onBattery")
+                textFormat: Text.PlainText
+                color: root.takeover === "charging" ? root.green : root.fg
+                font.family: Style.font.family
+                font.pixelSize: 15; font.bold: true
+              }
+              Text {
+                text: root.powerSubtitle
+                textFormat: Text.PlainText
+                color: root.dim
+                font.family: Style.font.family
+                font.pixelSize: 12
+              }
+            }
           }
         }
 

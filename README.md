@@ -35,6 +35,9 @@ a fresh screenshot, media and a hovering cursor.
   dismiss only that notification instead of clearing the whole queue.
 - Auto-hide: the pill tucks into the top edge when idle and comes back for
   takeovers, the empty desktop, screenshots, media and hover.
+- Plugging in the charger plays a green arrival: the battery fills, a bolt pops
+  in and a light sweeps across it, with the current percentage and time to full.
+  Unplugging gets a quieter "On battery" flash.
 - Live lyrics: an optional fourth card synced to the track, looked up on LRCLIB.
 - Two-finger horizontal swipes and horizontal wheel scroll turn pages.
 - The pill no longer tucks away while you are using it: panels opened from
