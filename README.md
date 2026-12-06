@@ -39,6 +39,9 @@ a fresh screenshot, media and a hovering cursor.
   in and a light sweeps across it, with the current percentage and time to full.
   Unplugging gets a quieter "On battery" flash.
 - Live lyrics: an optional fourth card synced to the track, looked up on LRCLIB.
+- System tray apps get a row of icons on the controls card: left-click for the
+  app's primary action, middle-click for its secondary action, and right-click
+  for the app's own menu inside the Island.
 - Two-finger horizontal swipes and horizontal wheel scroll turn pages.
 - The pill no longer tucks away while you are using it: panels opened from
   the controls card hold it down, the hover zone extends past the bottom
@@ -57,6 +60,16 @@ times out while the pointer is on it; move the pointer off the card to fold
 it, or press Escape, the close button, or the same shortcut. The stock power, network and Bluetooth bar widgets are not needed for
 these controls. Notification history remains owned by Omarchy's notification
 service.
+
+## System tray
+
+The controls card carries a row of the running StatusNotifierItems, the same
+icons the bar's tray widget reads. Left-click an icon to run the app's primary
+action, middle-click for its secondary action, and right-click to open the app's
+own menu inside the Island. Apps that publish no D-Bus menu, such as Windows
+apps under Wine, draw their own context menu at the pointer instead. Hovering an
+icon names the app. More than a dozen apps collapse into a "+N" chip; the bar's
+tray drawer remains the place to pin or hide them.
 
 ### Keyboard shortcuts
 

@@ -9,6 +9,7 @@ import Quickshell.Networking
 import Quickshell.Services.Mpris
 import Quickshell.Services.Pipewire
 import Quickshell.Services.UPower
+import Quickshell.Services.SystemTray
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui as Ui
@@ -217,7 +218,7 @@ Item {
   property bool settingsMenuOpen: false
   property string settingsFocus: "battery"
   property int page: 0               // hover card: 0 = now playing, 1 = controls, 2 = system, 3 = lyrics
-  readonly property bool expanded: hovered || peek || forcedOpen || settingsMenuOpen
+  readonly property bool expanded: hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen
   // Even a forgotten IPC expansion cannot pin the pill forever.
   Timer { id: forcedTimer; interval: 30000; onTriggered: root.forcedOpen = false }
   onForcedOpenChanged: if (forcedOpen) { forcedTimer.restart(); leaveTimer.stop() }
@@ -227,7 +228,7 @@ Item {
     // change made on the card is already shown there, and morphing the card
     // into a capsule would drop the hover and tuck the pill a moment later.
     // finishNotification() leaves a toast to the shell while this holds.
-    if (hovered || forcedOpen || settingsMenuOpen) return
+    if (hovered || forcedOpen || settingsMenuOpen || trayMenuOpen) return
     takeover = kind; tIcon = icon; tTitle = title; tBody = body; tValue = value
     if (kind !== "notif") { tHasAction = false; keepToast = false }
     takeTimer.interval = ms
@@ -247,12 +248,13 @@ Item {
     // A menu gets a slightly longer grace than the hover card, so a slip off
     // an edge row does not dismiss it mid-read. While the pointer stays on the
     // card the timer is stopped outright, so a menu never times out under you.
-    interval: root.settingsMenuOpen ? 700 : (root.expanded ? 500 : 250)
+    interval: (root.settingsMenuOpen || root.trayMenuOpen) ? 700 : (root.expanded ? 500 : 250)
     onTriggered: {
       root.hovered = false
       root.forcedOpen = false
       // Hovering away is the natural way out of a menu, just like the card.
       if (root.settingsMenuOpen) root.closeSettingsMenu()
+      if (root.trayMenuOpen) root.closeTrayMenu()
     }
   }
 
@@ -305,7 +307,7 @@ Item {
     // While the pill is under the cursor its toast would be refused (see
     // showTakeover) and killing the shell's here would leave it unseen, so
     // the notification stays with the shell's own toast until the hover ends.
-    if (hovered || forcedOpen || settingsMenuOpen) return
+    if (hovered || forcedOpen || settingsMenuOpen || trayMenuOpen) return
     tAppName = BatteryModel.notificationText(s[0], 128)
     tIcon = BatteryModel.safeIconName(s[1])
     notificationActions = BatteryModel.notificationActions(nActions)
@@ -653,6 +655,19 @@ Item {
       return "invalid"
     }
     function scroll(dir: string): string { root.scrollVolume(dir === "up" ? 1 : -1); return "ok" }
+    // `tray open <id>` opens that app's own menu inside the island, for scripts
+    // and screenshots. The id is the StatusNotifierItem Id (e.g. TelegramDesktop).
+    function tray(action: string, id: string): string {
+      if (String(action) !== "open") return "invalid"
+      var items = root.trayItems
+      for (var i = 0; i < items.length; i++) {
+        if (String(items[i].id || "") === String(id || "")) {
+          root.openTrayMenu(items[i])
+          return root.trayMenuOpen ? "open" : "closed"
+        }
+      }
+      return "not-found"
+    }
     // `panel wifi` (or the raw widget id, omarchy.network) opens that bar panel.
     function panel(name: string): string {
       var map = { wifi: "omarchy.network", network: "omarchy.network", bluetooth: "omarchy.bluetooth",
@@ -673,6 +688,8 @@ Item {
         wifi: root.wifiLabel, bt: root.btLabel, bright: Math.round(Math.max(0, root.brightVal) * 100), tucked: root.tucked, home: root.desktopEmpty, peek: root.peek,
         panel: root.panelOpen, hovered: root.hovered, forced: root.forcedOpen,
         settingsMenu: root.settingsMenuOpen, settingsFocus: root.settingsFocus,
+        trayMenu: root.trayMenuOpen, trayTitle: root.trayMenuTitle, trayDepth: root.trayMenuDepth,
+        tray: root.trayItems.map(function(t) { return String(t.id || "") }),
         zone: [Math.round(hitZone.x), Math.round(hitZone.y), Math.round(hitZone.width), Math.round(hitZone.height)],
         pillH: Math.round(pill.height),
         controls: root.panelControls.map(function(c) { return c.id }) })
@@ -745,6 +762,7 @@ Item {
   }
   function toggleSettingsMenu(section) {
     if (section !== "battery" && section !== "wifi" && section !== "bluetooth") return
+    if (trayMenuOpen) closeTrayMenu()
     if (settingsMenuOpen && settingsFocus === section) {
       settingsMenuOpen = false
       return
@@ -769,6 +787,137 @@ Item {
       if (keyCatcher) keyCatcher.forceActiveFocus()
     })
   }
+
+  // ---- System tray: the same StatusNotifierItems the bar's tray reads. The
+  //      icons live on the controls card, and each app's own D-Bus menu opens
+  //      inside the island (Quickshell cannot show platform menus outside
+  //      QApplication mode, so the island renders the entries itself).
+  readonly property var trayItems: {
+    var values = SystemTray.items ? SystemTray.items.values : []
+    var out = []
+    for (var i = 0; i < values.length; i++) {
+      var item = values[i]
+      if (!item || item.status === Status.Passive) continue
+      out.push(item)
+    }
+    return out
+  }
+  readonly property bool trayRowVisible: trayItems.length > 0
+  // A dozen chips fit across the card; beyond that the bar's own tray widget
+  // is the place to manage the long tail.
+  readonly property var trayVisibleItems: trayItems.length > 12 ? trayItems.slice(0, 11) : trayItems
+  readonly property int trayOverflow: Math.max(0, trayItems.length - trayVisibleItems.length)
+  function trayLabel(item) {
+    if (!item) return ""
+    var tip = String(item.tooltipTitle || "").trim()
+    if (tip !== "") return tip
+    var title = String(item.title || "").trim()
+    if (title !== "") return title
+    var id = String(item.id || "")
+    var slash = id.lastIndexOf("/")
+    return slash !== -1 ? id.substring(slash + 1) : id
+  }
+  property var trayMenuOwner: null
+  property var trayMenuStack: []
+  readonly property bool trayMenuOpen: trayMenuOwner !== null
+  readonly property int trayMenuDepth: trayMenuStack.length
+  readonly property var trayMenuEntries: {
+    var model = trayMenuDepth > 0 ? trayMenuStack[trayMenuDepth - 1].opener.children
+      : trayMenuOpener.children
+    return model && model.values ? model.values : []
+  }
+  readonly property string trayMenuTitle: {
+    if (trayMenuDepth > 0) return String(trayMenuStack[trayMenuDepth - 1].title || "")
+    if (!trayMenuOwner) return ""
+    var title = String(trayMenuOwner.title || "").trim()
+    return title !== "" ? title : trayLabel(trayMenuOwner)
+  }
+  // Most SNI apps repeat their own name as the first, submenu-bearing row and
+  // pad the top with a separator. Those describe the app, not an action, so
+  // the island's header already carries them.
+  function trayMenuRows() {
+    var entries = trayMenuEntries
+    var out = []
+    var ownerTitle = String(trayMenuOwner ? (trayMenuOwner.title || "") : "").toLowerCase()
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i]
+      if (!entry) continue
+      if (trayMenuDepth === 0 && i === 0 && entry.hasChildren
+          && String(entry.text || "").toLowerCase() === ownerTitle) continue
+      if (trayMenuDepth === 0 && i <= 1 && entry.isSeparator) continue
+      out.push(entry)
+    }
+    return out
+  }
+  Component { id: trayOpenerComponent; QsMenuOpener {} }
+
+  function resetTrayMenu() {
+    // Clear the reactive stack before tearing anything down, then destroy
+    // deepest first: an inner opener's entry belongs to its parent's model.
+    var openers = trayMenuStack
+    trayMenuStack = []
+    for (var i = openers.length - 1; i >= 0; i--) openers[i].opener.destroy()
+  }
+  function openTrayMenu(item) {
+    if (!item) return
+    // Apps that publish no D-Bus menu (Wine) draw their own at the pointer.
+    if (!item.hasMenu) {
+      Quickshell.execDetached(["omarchy-tray-context-menu", String(item.id || "")])
+      return
+    }
+    if (!item.menu) return
+    if (settingsMenuOpen) settingsMenuOpen = false
+    resetTrayMenu()
+    trayMenuOwner = item
+    leaveTimer.stop()
+    endTakeover()
+    peek = false
+    peekTimer.stop()
+    Qt.callLater(function() { if (keyCatcher) keyCatcher.forceActiveFocus() })
+  }
+  function closeTrayMenu() {
+    resetTrayMenu()
+    trayMenuOwner = null
+  }
+  function enterTraySubmenu(entry, title) {
+    if (!entry) return
+    var opener = trayOpenerComponent.createObject(root, { menu: entry })
+    if (!opener) return
+    var stack = trayMenuStack.slice()
+    stack.push({ opener: opener, title: String(title || "") })
+    trayMenuStack = stack
+    if (trayMenuList) trayMenuList.contentY = 0
+  }
+  function leaveTraySubmenu() {
+    if (trayMenuStack.length === 0) return
+    var stack = trayMenuStack.slice()
+    var top = stack.pop()
+    trayMenuStack = stack
+    top.opener.destroy()
+    if (trayMenuList) trayMenuList.contentY = 0
+  }
+  function pressTrayItem(item, button) {
+    if (!item) return
+    if (button === Qt.RightButton) openTrayMenu(item)
+    else if (button === Qt.MiddleButton) item.secondaryActivate()
+    else if (item.onlyMenu) openTrayMenu(item)
+    else item.activate()
+  }
+  function triggerTrayEntry(entry) {
+    if (!entry || entry.isSeparator || !entry.enabled) return
+    if (entry.hasChildren) { enterTraySubmenu(entry, entry.text); return }
+    entry.triggered()
+    closeTrayMenu()
+  }
+  function trayIconSymbolic(icon) {
+    var name = String(icon || "").split("?")[0]
+    return name.slice(-9) === "-symbolic"
+  }
+  onTrayMenuOpenChanged: if (trayMenuOpen) Qt.callLater(function() {
+    if (keyCatcher) keyCatcher.forceActiveFocus()
+  })
+  // If the app behind an open menu exits, do not leave its menu on screen.
+  onTrayItemsChanged: if (trayMenuOwner && trayItems.indexOf(trayMenuOwner) === -1) closeTrayMenu()
 
   // ---- Native controls: the same services the bar's own panels use, wired
   //      into rows on the controls card. Toggles and sliders act right on the
@@ -1281,6 +1430,7 @@ Item {
   Timer { interval: 3000; running: true; repeat: true; triggeredOnStart: true; onTriggered: if (!shotProc.running) shotProc.running = true }
 
   readonly property real targetW: {
+    if (trayMenuOpen) return maxCardW
     if (takeover === "notif") return notificationActions.length > 1 ? 460
       : (notificationActions.length > 0 ? 420 : 380)
     if (takeover === "volume" || takeover === "brightness") return 260
@@ -1291,14 +1441,57 @@ Item {
     return compactW
   }
   readonly property real targetH: {
+    if (trayMenuOpen) {
+      // Fit the menu's own rows so a two-item menu does not open a mostly
+      // empty card; long menus stop at maxCardH and scroll inside.
+      var rows = trayMenuRows()
+      var content = 0
+      for (var i = 0; i < rows.length; i++) content += rows[i].isSeparator ? 9 : 28
+      return Math.max(132, Math.min(maxCardH, 62 + content + 4))
+    }
     if (takeover === "notif") return 64
     if (takeover === "volume" || takeover === "brightness") return 48
     if (takeover === "charging" || takeover === "unplugged") return 58
     if (takeover === "workspace" || takeover === "caps") return 44
     if (settingsMenuOpen) return maxCardH
     if (expanded) return page === 0 ? (hasMedia ? 188 : 140)
-      : (page === 1 ? (root.source !== null ? 168 : 140) : (page === 2 ? 184 : maxCardH))
+      : (page === 1 ? ((root.source !== null ? 168 : 140) + (root.trayRowVisible ? 36 : 0))
+      : (page === 2 ? 184 : maxCardH))
     return compactH
+  }
+
+  // Root opener for the tray menu the island draws itself. Submenu levels get
+  // their own opener (see enterTraySubmenu); this one tracks trayMenuOwner.
+  QsMenuOpener { id: trayMenuOpener; menu: root.trayMenuOwner ? root.trayMenuOwner.menu : null }
+
+  // A tray icon, recolouring symbolic art with the island foreground so it
+  // stays legible against the body colour (copied from the bar's tray widget).
+  component TrayGlyph: Item {
+    id: trayGlyph
+    required property var icon
+    readonly property bool symbolic: root.trayIconSymbolic(icon)
+    Image {
+      id: trayGlyphImage
+      anchors.fill: parent
+      fillMode: Image.PreserveAspectFit
+      sourceSize.width: 28
+      sourceSize.height: 28
+      source: String(trayGlyph.icon || "")
+      visible: !trayGlyph.symbolic
+      layer.enabled: trayGlyph.symbolic
+    }
+    Rectangle {
+      anchors.fill: trayGlyphImage
+      color: root.fg
+      visible: trayGlyph.symbolic
+      layer.enabled: trayGlyph.symbolic
+      layer.effect: MultiEffect {
+        maskEnabled: true
+        maskSource: trayGlyphImage
+        maskThresholdMin: 0.5
+        maskSpreadAtMin: 1.0
+      }
+    }
   }
 
   PanelWindow {
@@ -1313,7 +1506,7 @@ Item {
     WlrLayershell.namespace: "maestro-island"
     // A hidden menu takes the keyboard so Escape can fold it away; the rest of
     // the time the surface asks for no focus and never interrupts typing.
-    WlrLayershell.keyboardFocus: root.settingsMenuOpen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: (root.settingsMenuOpen || root.trayMenuOpen) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     // Only the hit zone takes input. Glow and tooltip are visual only.
     mask: Region { item: hitZone }
 
@@ -1321,8 +1514,15 @@ Item {
     Item {
       id: keyCatcher
       anchors.fill: parent
-      focus: root.settingsMenuOpen
-      Keys.onEscapePressed: root.closeSettingsMenu()
+      focus: root.settingsMenuOpen || root.trayMenuOpen
+      Keys.onEscapePressed: {
+        if (root.trayMenuOpen) {
+          if (root.trayMenuDepth > 0) root.leaveTraySubmenu()
+          else root.closeTrayMenu()
+        } else {
+          root.closeSettingsMenu()
+        }
+      }
     }
 
     Item {
@@ -1337,7 +1537,7 @@ Item {
       // neither outrun the card opening under it nor fall out of it mid-swipe.
       // An open hidden menu or a scripted expansion also needs the full
       // rectangle, since neither has to come from a real pointer hover.
-      readonly property bool wide: root.hovered || root.settingsMenuOpen || root.forcedOpen
+      readonly property bool wide: root.hovered || root.settingsMenuOpen || root.trayMenuOpen || root.forcedOpen
       x: wide ? (parent.width - root.maxCardW) / 2 - root.hoverMargin : pill.x
       y: 0
       width: wide ? root.maxCardW + 2 * root.hoverMargin : pill.width
@@ -1404,7 +1604,7 @@ Item {
         orientation: Qt.Horizontal
         onWheel: function(event) {
           gestureEnd.restart()
-          if (pill.swiped || root.takeover !== "" || root.settingsMenuOpen) return
+          if (pill.swiped || root.takeover !== "" || root.settingsMenuOpen || root.trayMenuOpen) return
           pill.hAcc += event.angleDelta.x
           if (Math.abs(pill.hAcc) >= 60) {
             // Qt reports a swipe to the right as a negative x delta.
@@ -1423,7 +1623,7 @@ Item {
           gestureEnd.restart()
           // Shift + scroll turns the page for touchpads that send no
           // sideways events at all.
-          if ((event.modifiers & Qt.ShiftModifier) && dy !== 0 && !pill.swiped && !root.settingsMenuOpen) {
+          if ((event.modifiers & Qt.ShiftModifier) && dy !== 0 && !pill.swiped && !root.settingsMenuOpen && !root.trayMenuOpen) {
             pill.hAcc += dy
             if (Math.abs(pill.hAcc) >= 60) {
               root.page = pill.hAcc < 0 ? (root.page + 1) % root.pageCount
@@ -1435,6 +1635,9 @@ Item {
           }
           pill.vAcc += dy
           while (Math.abs(pill.vAcc) >= 120) {
+            // A menu owns the wheel: it scrolls its own list instead of the
+            // system volume.
+            if (root.settingsMenuOpen || root.trayMenuOpen) { pill.vAcc = 0; return }
             root.scrollVolume(pill.vAcc)
             pill.vAcc -= pill.vAcc > 0 ? 120 : -120
           }
@@ -1447,7 +1650,7 @@ Item {
         xAxis.enabled: true
         yAxis.enabled: false
         onTranslationChanged: {
-          if (!active || pill.dragged || !root.expanded || root.takeover !== "" || root.settingsMenuOpen
+          if (!active || pill.dragged || !root.expanded || root.takeover !== "" || root.settingsMenuOpen || root.trayMenuOpen
               || Math.abs(translation.x) < 40) return
           root.page = translation.x < 0 ? (root.page + 1) % root.pageCount
             : (root.page + root.pageCount - 1) % root.pageCount
@@ -1471,10 +1674,11 @@ Item {
         id: view
         anchors.fill: parent
         readonly property bool idle: root.takeover === "" && !root.expanded
-        readonly property bool card0: root.takeover === "" && root.expanded && !root.settingsMenuOpen && root.page === 0
-        readonly property bool card1: root.takeover === "" && root.expanded && !root.settingsMenuOpen && root.page === 1
-        readonly property bool card2: root.takeover === "" && root.expanded && !root.settingsMenuOpen && root.page === 2
-        readonly property bool card3: root.takeover === "" && root.expanded && !root.settingsMenuOpen && root.page === 3
+        readonly property bool cardsHidden: root.settingsMenuOpen || root.trayMenuOpen
+        readonly property bool card0: root.takeover === "" && root.expanded && !cardsHidden && root.page === 0
+        readonly property bool card1: root.takeover === "" && root.expanded && !cardsHidden && root.page === 1
+        readonly property bool card2: root.takeover === "" && root.expanded && !cardsHidden && root.page === 2
+        readonly property bool card3: root.takeover === "" && root.expanded && !cardsHidden && root.page === 3
 
         // ---- Compact: clock, media and the always-on status glyphs. Battery,
         //      Wi-Fi and Bluetooth are deliberately absent; they live in the
@@ -2211,6 +2415,82 @@ Item {
               }
             }
           }
+
+          // System tray: one chip per running app. Left click runs the app's
+          // primary action, middle click its secondary, right click opens the
+          // app's own D-Bus menu inside the island. Apps that publish only a
+          // menu (onlyMenu) open it on a plain click too.
+          Item {
+            visible: root.trayRowVisible
+            width: parent.width; height: visible ? 28 : 0
+
+            Text {
+              id: trayCaption
+              anchors.verticalCenter: parent.verticalCenter
+              text: "Apps"; textFormat: Text.PlainText
+              color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+            }
+
+            Row {
+              anchors {
+                left: trayCaption.right; leftMargin: 12
+                right: parent.right; verticalCenter: parent.verticalCenter
+              }
+              spacing: 6
+              Repeater {
+                model: root.trayVisibleItems
+                delegate: Rectangle {
+                  required property var modelData
+                  width: 28; height: 28; radius: 8
+                  color: trayChip.containsMouse ? root.chip : "transparent"
+                  Behavior on color { ColorAnimation { duration: Style.duration(90) } }
+                  TrayGlyph {
+                    anchors.centerIn: parent
+                    width: 17; height: 17
+                    icon: modelData.icon
+                  }
+                  MouseArea {
+                    id: trayChip
+                    anchors.fill: parent
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onEntered: root.showTip(root.trayLabel(modelData), parent)
+                    onExited: root.hideTip(parent)
+                    onPressed: function(mouse) {
+                      if (mouse.button === Qt.RightButton) {
+                        root.openTrayMenu(modelData)
+                        mouse.accepted = true
+                      }
+                    }
+                    onClicked: function(mouse) {
+                      if (mouse.button === Qt.RightButton) mouse.accepted = true
+                      else root.pressTrayItem(modelData, mouse.button)
+                    }
+                  }
+                }
+              }
+              // More apps than fit: point at the bar's own tray drawer rather
+              // than hiding the overflow silently.
+              Rectangle {
+                visible: root.trayOverflow > 0
+                width: 28; height: 28; radius: 8
+                color: overflowMouse.containsMouse ? root.chip : "transparent"
+                Text {
+                  anchors.centerIn: parent
+                  text: "+" + root.trayOverflow; textFormat: Text.PlainText
+                  color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+                }
+                MouseArea {
+                  id: overflowMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  onEntered: root.showTip("More tray apps in the bar", parent)
+                  onExited: root.hideTip(parent)
+                }
+              }
+            }
+          }
         }
 
         // ================= Hover card, page 2: quick launch + system glance =================
@@ -2753,6 +3033,169 @@ Item {
           }
         }
 
+        // ================= Tray app menu =================
+        // One app's own D-Bus menu, drawn inside the island: the shell does not
+        // run in QApplication mode, so Quickshell cannot show a platform menu.
+        // Opening a submenu pushes a new QsMenuOpener (see enterTraySubmenu).
+        Item {
+          x: 0; y: 0; width: parent.width; height: parent.height
+          opacity: root.trayMenuOpen ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { NumberAnimation { duration: Style.duration(160) } }
+
+          // Header: back chevron for a submenu, the app or submenu name, and
+          // the close button pinned to the right edge.
+          Item {
+            x: 18; y: 12; width: parent.width - 36; height: 32
+
+            Row {
+              id: trayHeaderRow
+              anchors { left: parent.left; right: trayClose.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
+              spacing: 8
+
+              Rectangle {
+                id: trayBack
+                visible: root.trayMenuDepth > 0
+                width: 24; height: 24; radius: 12
+                color: trayBackMouse.containsMouse ? root.chip : "transparent"
+                Text {
+                  anchors.centerIn: parent
+                  text: "󰅁"; textFormat: Text.PlainText
+                  color: root.fg; font.family: Style.font.family; font.pixelSize: 13
+                }
+                MouseArea {
+                  id: trayBackMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  onClicked: root.leaveTraySubmenu()
+                }
+              }
+
+              Text {
+                width: trayHeaderRow.width - (root.trayMenuDepth > 0 ? 32 : 0)
+                text: root.trayMenuTitle; textFormat: Text.PlainText
+                elide: Text.ElideRight
+                color: root.fg; font.family: Style.font.family; font.pixelSize: 13; font.bold: true
+              }
+            }
+
+            Rectangle {
+              id: trayClose
+              width: 24; height: 24; radius: 12
+              anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+              color: trayCloseMouse.pressed ? root.chip : "transparent"
+              Text {
+                anchors.centerIn: parent
+                text: "󰅖"; textFormat: Text.PlainText
+                color: root.dim; font.family: Style.font.family; font.pixelSize: 13
+              }
+              MouseArea {
+                id: trayCloseMouse
+                anchors.fill: parent
+                onClicked: root.closeTrayMenu()
+              }
+            }
+          }
+
+          Flickable {
+            id: trayMenuList
+            x: 14; y: 50; width: parent.width - 28
+            height: Math.max(0, parent.height - 62)
+            contentWidth: width
+            contentHeight: trayMenuColumn.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            flickableDirection: Flickable.VerticalFlick
+            interactive: contentHeight > height
+
+            Column {
+              id: trayMenuColumn
+              width: trayMenuList.width
+              spacing: 0
+
+              Repeater {
+                model: root.trayMenuRows()
+                delegate: Item {
+                  required property var modelData
+                  width: trayMenuColumn.width
+                  height: modelData.isSeparator ? 9 : 28
+                  opacity: modelData.enabled ? 1 : 0.45
+
+                  Rectangle {
+                    visible: modelData.isSeparator
+                    anchors {
+                      left: parent.left; right: parent.right
+                      leftMargin: 8; rightMargin: 8; verticalCenter: parent.verticalCenter
+                    }
+                    height: 1
+                    color: root.dim; opacity: 0.25
+                  }
+
+                  Rectangle {
+                    visible: !modelData.isSeparator
+                    anchors.fill: parent
+                    radius: 6
+                    color: trayEntryMouse.containsMouse && modelData.enabled ? root.chip : "transparent"
+                  }
+
+                  // Check/radio tick, only for entries that use one.
+                  Text {
+                    visible: !modelData.isSeparator && modelData.buttonType !== QsMenuButtonType.None
+                    width: 18
+                    anchors { left: parent.left; leftMargin: 4; verticalCenter: parent.verticalCenter }
+                    horizontalAlignment: Text.AlignHCenter
+                    text: modelData.checkState === Qt.Checked ? "󰄬" : ""
+                    textFormat: Text.PlainText
+                    color: root.fg; font.family: Style.font.family; font.pixelSize: 11
+                  }
+
+                  Image {
+                    id: trayEntryIcon
+                    visible: !modelData.isSeparator && String(modelData.icon || "") !== ""
+                    anchors { left: parent.left; leftMargin: 24; verticalCenter: parent.verticalCenter }
+                    width: 15; height: 15
+                    fillMode: Image.PreserveAspectFit
+                    sourceSize.width: 30
+                    sourceSize.height: 30
+                    source: String(modelData.icon || "")
+                  }
+
+                  Text {
+                    visible: !modelData.isSeparator
+                    anchors {
+                      left: parent.left
+                      leftMargin: trayEntryIcon.visible ? 46
+                        : (modelData.buttonType !== QsMenuButtonType.None ? 26 : 12)
+                      right: traySubmenuGlyph.left; rightMargin: 8
+                      verticalCenter: parent.verticalCenter
+                    }
+                    text: modelData.text; textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    color: root.fg; font.family: Style.font.family; font.pixelSize: 11
+                  }
+
+                  Text {
+                    id: traySubmenuGlyph
+                    visible: !modelData.isSeparator && modelData.hasChildren
+                    anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
+                    text: "󰅂"; textFormat: Text.PlainText
+                    color: root.dim; font.family: Style.font.family; font.pixelSize: 11
+                  }
+
+                  MouseArea {
+                    id: trayEntryMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    enabled: !modelData.isSeparator && modelData.enabled
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: root.triggerTrayEntry(modelData)
+                  }
+                }
+              }
+            }
+          }
+        }
+
 
         // ================= Hover card, page 3: lyrics =================
 
@@ -2833,7 +3276,7 @@ Item {
         Row {
           anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 7 }
           spacing: 6
-          opacity: root.takeover === "" && root.expanded && !root.settingsMenuOpen ? 1 : 0
+          opacity: root.takeover === "" && root.expanded && !root.settingsMenuOpen && !root.trayMenuOpen ? 1 : 0
           visible: opacity > 0
           Behavior on opacity { NumberAnimation { duration: Style.duration(200) } }
           Repeater {
@@ -2864,7 +3307,7 @@ Item {
           width: 110; height: 24
           spacing: 4
           z: 10
-          visible: root.takeover === "" && root.expanded && !root.settingsMenuOpen && root.page === 0
+          visible: root.takeover === "" && root.expanded && !root.settingsMenuOpen && !root.trayMenuOpen && root.page === 0
 
           Rectangle {
             width: 54; height: 24; radius: 12; color: root.chip

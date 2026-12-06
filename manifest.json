@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "maestro.island",
   "name": "Island",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "author": "Ezz El Dine Ayman",
-  "description": "Dynamic Island style pill with a clock and media idle state and hidden Battery, Wi-Fi and Bluetooth menus built from Omarchy's live services, plus actionable notifications and live lyrics.",
+  "description": "Dynamic Island style pill with a clock and media idle state and hidden Battery, Wi-Fi and Bluetooth menus built from Omarchy's live services, system tray app icons and their menus, plus actionable notifications and live lyrics.",
   "kinds": [
     "service"
   ],
