@@ -563,7 +563,7 @@ Item {
   }
   onSettingsFocusChanged: { closeSettingsContext(); syncWifiScanner() }
 
-  // ---- System glance: only sampled while page 1 is on screen.
+  // ---- System glance: only sampled while the system card (page 2) is on screen.
   property var cpuHist: []
   property var netHist: []
   property real cpuNow: 0
@@ -620,7 +620,7 @@ Item {
   Timer {
     interval: 1500
     repeat: true
-    running: root.expanded && root.page === 1
+    running: root.expanded && root.page === 2
     triggeredOnStart: true
     onTriggered: if (!sysProc.running) sysProc.running = true
   }
