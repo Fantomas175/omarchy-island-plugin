@@ -1,4 +1,4 @@
-# Island (maintained fork)
+# OmaIsland
 
 A Dynamic Island style pill for the Omarchy shell. It floats just below the
 top edge, idles as a small capsule showing the clock, the playing track's
@@ -6,18 +6,21 @@ pulse and title, and the active status glyphs, and expands on hover or click. Wh
 of the way; it slides back down on its own for takeovers, an empty desktop,
 a fresh screenshot, media and a hovering cursor.
 
-![The Island pill expanded, showing the clock, date, status toggles](preview.png)
+![OmaIsland expanded, showing the clock, date and status glyphs](preview.png)
 
-> **A maintained fork.** Island was created by **Ezz El Dine Ayman
-> ([@Fantomas175](https://github.com/Fantomas175))** — all credit for the
-> original plugin and its design is theirs. This fork carries the project
-> forward with fixes and new features while the original repository was not
-> accepting changes; see
+![The controls card with the volume sliders and the tray apps row](preview-controls.png)
+
+> **A maintained fork, published as OmaIsland.** Island was created by
+> **Ezz El Dine Ayman ([@Fantomas175](https://github.com/Fantomas175))** — all
+> credit for the original plugin and its design is theirs. This fork is
+> maintained by **Kushal Meghani
+> ([@KushalMeghani1644](https://github.com/KushalMeghani1644))** and carries
+> the project forward with fixes and new features; see
 > [the upstream repo](https://github.com/Fantomas175/omarchy-island-plugin)
 > for the original. The live-lyrics page additionally borrows LRC parsing and
 > candidate-scoring logic from the
 > [crmne.lyrics](https://github.com/crmne/lyrics) plugin (MIT, © Carmine
-> Paolino). Both are MIT-licensed; this fork stays MIT.
+> Paolino). Both are MIT-licensed; OmaIsland stays MIT.
 
 ## What this fork changes
 
@@ -71,15 +74,17 @@ apps under Wine, draw their own context menu at the pointer instead. Hovering an
 icon names the app. More than a dozen apps collapse into a "+N" chip; the bar's
 tray drawer remains the place to pin or hide them.
 
+![A tray app's own menu opened inside the Island](preview-tray.png)
+
 ### Keyboard shortcuts
 
 Omarchy's stock panel shortcuts can open these menus instead. Add the rebinds
 to `~/.config/hypr/bindings.lua` and reload Hyprland:
 
 ```lua
-o.rebind("SUPER + CTRL + P", "Battery", "omarchy-shell maestro.island menu battery")
-o.rebind("SUPER + CTRL + N", "Wi-Fi", "omarchy-shell maestro.island menu wifi")
-o.rebind("SUPER + CTRL + B", "Bluetooth", "omarchy-shell maestro.island menu bluetooth")
+o.rebind("SUPER + CTRL + P", "Battery", "omarchy-shell io.github.kushalmeghani1644.island menu battery")
+o.rebind("SUPER + CTRL + N", "Wi-Fi", "omarchy-shell io.github.kushalmeghani1644.island menu wifi")
+o.rebind("SUPER + CTRL + B", "Bluetooth", "omarchy-shell io.github.kushalmeghani1644.island menu bluetooth")
 ```
 
 The menu opens without moving the mouse (the pill slides down for it), Escape
@@ -87,29 +92,42 @@ folds it away, and pressing the same shortcut again toggles it closed.
 
 ## Install
 
-```sh
-omarchy plugin add https://github.com/KushalMeghani1644/omarchy-island-plugin --enable
-```
-
-Updating an installed copy? The island declares `keepLoaded`, so it survives
-plugin rescans: run `omarchy restart shell` once after updating to load the
-new code.
-
-Coming from the original plugin? It installs under the same id
-(`maestro.island`), so the fork replaces an existing install and keeps your
-settings. Point an installed copy at this fork by editing its remote:
+OmaIsland needs Omarchy Quattro (the Quickshell shell). It installs as a
+service plugin:
 
 ```sh
-cd ~/.config/omarchy/plugins/maestro.island
-git remote set-url origin https://github.com/KushalMeghani1644/omarchy-island-plugin.git
-omarchy plugin update maestro.island
+omarchy plugin add https://github.com/KushalMeghani1644/OmaIsland --enable
 ```
+
+The plugin ID is `io.github.kushalmeghani1644.island`. `keepLoaded` is set, so
+the plugin survives rescans; run `omarchy restart shell` once after updating to
+load new code.
+
+### Upgrading from an earlier build of this fork
+
+Early builds of this fork reused the original's ID, `maestro.island`. This
+release uses its own ID, so remove the old copy before installing:
+
+```sh
+omarchy plugin disable maestro.island
+omarchy plugin remove maestro.island
+```
+
+Then install OmaIsland as above. If you kept settings under the old
+`maestro.island` block in `~/.config/omarchy/shell.json`, copy them into the
+new `io.github.kushalmeghani1644.island` block.
+
+### Alongside the original Island
+
+The original Island is a separate plugin that also uses `maestro.island`.
+OmaIsland can be installed alongside it, but enable only one at a time or you
+will see two pills.
 
 ## Remove
 
 ```sh
-omarchy plugin disable maestro.island   # turn it off, keep the files
-omarchy plugin remove maestro.island    # disable and delete the plugin folder
+omarchy plugin disable io.github.kushalmeghani1644.island   # turn it off, keep the files
+omarchy plugin remove io.github.kushalmeghani1644.island    # disable and delete the plugin folder
 ```
 
 The shell's own toasts and notifications return as soon as the island is
@@ -123,7 +141,7 @@ The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edi
 
 ```json
 {
-  "id": "maestro.island",
+  "id": "io.github.kushalmeghani1644.island",
   "opacity": 0.7,
   "weather": false,
   "lyrics": false,
@@ -141,6 +159,16 @@ The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edi
 | `lyrics` | `false` | Live lyrics on a fourth card, highlighted in time with the track; tap a line to seek. Looks each track up on `https://lrclib.net` once while it plays, using the player's track metadata. |
 | `weather` | `false` | Show the current temperature. Fetches `https://wttr.in/?format=%t` every 30 minutes; your IP is visible to that service. |
 | `clocks` | `[]` | Up to 3 world clocks. `tz` is an IANA timezone name. |
+
+## Dependencies
+
+OmaIsland relies on the tools that ship with Omarchy: `omarchy` /
+`omarchy-shell`, `wpctl` (PipeWire), `pactl`, `fuser`, `powerprofilesctl`, and
+the `omarchy-network-wifi`, `omarchy-bluetooth`, `omarchy-brightness-display`,
+`omarchy-capture-screenrecording`, `omarchy-reminder` and `omarchy-toggle`
+helpers. It uses Quickshell's Qt 6 QML modules for media, networking, Bluetooth,
+UPower, PipeWire and the system tray. No extra packages, binaries or services
+are installed.
 
 ## Privacy and network
 
@@ -161,5 +189,5 @@ node --test tests/battery-model.test.js
 
 ## License
 
-MIT — © 2026 Ezz El Dine Ayman (original plugin), with fork changes by
-[@KushalMeghani1644](https://github.com/KushalMeghani1644). See [LICENSE](LICENSE).
+MIT — © 2026 Ezz El Dine Ayman (original Island), © 2026 Kushal Meghani
+(OmaIsland fork changes). See [LICENSE](LICENSE).

@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "id": "maestro.island",
-  "name": "Island",
-  "version": "1.13.0",
-  "author": "Ezz El Dine Ayman",
-  "description": "Dynamic Island style pill with a clock and media idle state and hidden Battery, Wi-Fi and Bluetooth menus built from Omarchy's live services, system tray app icons and their menus, plus actionable notifications and live lyrics.",
+  "id": "io.github.kushalmeghani1644.island",
+  "name": "OmaIsland",
+  "version": "1.14.0",
+  "author": "Kushal Meghani",
+  "description": "A Dynamic Island style pill for the Omarchy shell: media, battery/Wi-Fi/Bluetooth menus, system tray apps, notifications and live lyrics. A maintained fork of Island.",
   "kinds": [
     "service"
   ],

@@ -28,7 +28,7 @@ Item {
 
   // The shell hands service plugins no settings, so read this plugin's entry from
   // shell.json directly and follow edits to it.
-  readonly property string pluginId: manifest && manifest.id ? manifest.id : "maestro.island"
+  readonly property string pluginId: manifest && manifest.id ? manifest.id : "io.github.kushalmeghani1644.island"
   FileView {
     id: configFile
     path: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omarchy/shell.json"
@@ -128,7 +128,7 @@ Item {
   //      https://lrclib.net once while it plays, with track metadata from the
   //      player.
   readonly property bool lyricsEnabled: !!(settings && settings.lyrics === true)
-  readonly property string lyricsUA: "omarchy-island-plugin/1.2 (+https://github.com/Fantomas175/omarchy-island-plugin)"
+  readonly property string lyricsUA: "OmaIsland/1.14.0 (+https://github.com/KushalMeghani1644/OmaIsland)"
   property var lyrics: null            // a Lyrics.build() shape for the current track
   property int lyricsSerial: 0
   readonly property int lyricsPage: 3
@@ -618,9 +618,9 @@ Item {
     onTriggered: if (!sysProc.running) sysProc.running = true
   }
 
-  // `omarchy-shell maestro.island <fn>`: drive and inspect the island from scripts.
+  // `omarchy-shell io.github.kushalmeghani1644.island <fn>`: drive and inspect the island from scripts.
   ShellIpc {
-    target: "maestro.island"
+    target: "io.github.kushalmeghani1644.island"
     function press(kind: string): string { root.pressStatus(kind); return "ok" }
     function media(action: string): string {
       var p = root.player
