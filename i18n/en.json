@@ -29,6 +29,10 @@
   "wifi.disabled": "Wi-Fi disabled",
   "wifi.turnOn": "Turn on",
   "wifi.turnOff": "Turn off",
+  "wifi.connect": "Connect",
+  "wifi.disconnect": "Disconnect",
+  "wifi.forget": "Forget network",
+  "wifi.settings": "Network settings",
   "bluetooth.title": "Bluetooth",
   "bluetooth.scanning": "SCANNING",
   "bluetooth.paired": "DEVICES",
@@ -42,5 +46,12 @@
   "bluetooth.enabled": "Bluetooth enabled",
   "bluetooth.disabled": "Bluetooth disabled",
   "bluetooth.turnOn": "Turn on",
-  "bluetooth.turnOff": "Turn off"
+  "bluetooth.turnOff": "Turn off",
+  "bluetooth.connect": "Connect",
+  "bluetooth.pair": "Pair",
+  "bluetooth.disconnect": "Disconnect",
+  "bluetooth.forget": "Forget device",
+  "bluetooth.trust": "Trust device",
+  "bluetooth.untrust": "Untrust device",
+  "bluetooth.settings": "Bluetooth settings"
 }

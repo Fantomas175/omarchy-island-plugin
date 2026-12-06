@@ -217,6 +217,13 @@ Item {
   property bool forcedOpen: false
   property bool settingsMenuOpen: false
   property string settingsFocus: "battery"
+  // A small action menu opened by right-clicking a Wi-Fi or Bluetooth row (or
+  // its trailing dots). It lives inside the settings card, over the list.
+  property bool settingsContextOpen: false
+  property string settingsContextKind: ""
+  property var settingsContextRow: null
+  property real settingsContextX: 0
+  property real settingsContextY: 0
   property int page: 0               // hover card: 0 = now playing, 1 = controls, 2 = system, 3 = lyrics
   readonly property bool expanded: hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen
   // Even a forgotten IPC expansion cannot pin the pill forever.
@@ -554,7 +561,7 @@ Item {
     else page = 0
     syncWifiScanner()
   }
-  onSettingsFocusChanged: syncWifiScanner()
+  onSettingsFocusChanged: { closeSettingsContext(); syncWifiScanner() }
 
   // ---- System glance: only sampled while page 1 is on screen.
   property var cpuHist: []
@@ -668,6 +675,21 @@ Item {
       }
       return "not-found"
     }
+    // `context wifi <ssid>` / `context bluetooth <address>` opens the row's
+    // action menu, for scripts and screenshots (the pointer path is the same).
+    function context(kind: string, key: string): string {
+      if (kind !== "wifi" && kind !== "bluetooth") return "invalid"
+      var rows = kind === "wifi" ? root.wifiNetworkRows : root.bluetoothRows
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i]
+        var id = kind === "wifi" ? row.ssid : row.address
+        if (String(id) === String(key || "")) {
+          root.openSettingsContext(kind, row, 18, 54 + 16 + 2 + i * 27)
+          return root.settingsContextOpen ? "open" : "closed"
+        }
+      }
+      return "not-found"
+    }
     // `panel wifi` (or the raw widget id, omarchy.network) opens that bar panel.
     function panel(name: string): string {
       var map = { wifi: "omarchy.network", network: "omarchy.network", bluetooth: "omarchy.bluetooth",
@@ -688,6 +710,7 @@ Item {
         wifi: root.wifiLabel, bt: root.btLabel, bright: Math.round(Math.max(0, root.brightVal) * 100), tucked: root.tucked, home: root.desktopEmpty, peek: root.peek,
         panel: root.panelOpen, hovered: root.hovered, forced: root.forcedOpen,
         settingsMenu: root.settingsMenuOpen, settingsFocus: root.settingsFocus,
+        settingsContext: root.settingsContextOpen, settingsKind: root.settingsContextKind,
         trayMenu: root.trayMenuOpen, trayTitle: root.trayMenuTitle, trayDepth: root.trayMenuDepth,
         tray: root.trayItems.map(function(t) { return String(t.id || "") }),
         zone: [Math.round(hitZone.x), Math.round(hitZone.y), Math.round(hitZone.width), Math.round(hitZone.height)],
@@ -765,9 +788,11 @@ Item {
     if (trayMenuOpen) closeTrayMenu()
     if (settingsMenuOpen && settingsFocus === section) {
       settingsMenuOpen = false
+      settingsContextOpen = false
       return
     }
     settingsFocus = section
+    settingsContextOpen = false
     settingsMenuOpen = true
     endTakeover()
     peek = false
@@ -778,11 +803,71 @@ Item {
   }
   function closeSettingsMenu() {
     settingsMenuOpen = false
+    settingsContextOpen = false
+  }
+  function openSettingsContext(kind, row, x, y) {
+    if (!row) return
+    // The row path always has its section open; the IPC path may be called
+    // from a tucked pill, so open the section too.
+    if (!settingsMenuOpen || settingsFocus !== kind) {
+      settingsFocus = kind
+      settingsMenuOpen = true
+    }
+    settingsContextKind = kind
+    settingsContextRow = row
+    settingsContextX = x
+    settingsContextY = y
+    settingsContextOpen = true
+    // Keep the card open while the action menu is on screen, even if the
+    // pointer grazes the edge on its way to it.
+    leaveTimer.stop()
+  }
+  function closeSettingsContext() {
+    settingsContextOpen = false
+    settingsContextRow = null
+  }
+  function settingsContextAction(action) {
+    var row = settingsContextRow
+    var kind = settingsContextKind
+    if (!row) return
+    closeSettingsContext()
+    if (action === "panel") {
+      var panelId = kind === "wifi" ? "omarchy.network" : "omarchy.bluetooth"
+      closeSettingsMenu()
+      openPanel(panelId)
+      return
+    }
+    if (kind === "wifi") {
+      if (action === "forget") forgetWifiNetwork(row)
+      else pressWifiRow(row)
+      return
+    }
+    if (action === "forget") forgetBluetoothDevice(row)
+    else if (action === "trust") toggleBluetoothTrust(row)
+    else pressBluetoothRow(row)
+  }
+  readonly property var settingsContextActions: {
+    var row = settingsContextRow
+    if (!row) return []
+    var out = []
+    if (settingsContextKind === "wifi") {
+      out.push({ id: "toggle", label: row.connected ? strings.t("wifi.disconnect") : strings.t("wifi.connect") })
+      if (row.known) out.push({ id: "forget", label: strings.t("wifi.forget"), danger: true })
+      out.push({ id: "panel", label: strings.t("wifi.settings") })
+    } else {
+      out.push({ id: "toggle", label: row.connected ? strings.t("bluetooth.disconnect")
+        : (row.known ? strings.t("bluetooth.connect") : strings.t("bluetooth.pair")) })
+      if (row.known) out.push({ id: "forget", label: strings.t("bluetooth.forget"), danger: true })
+      if (row.known) out.push({ id: "trust", label: row.trusted ? strings.t("bluetooth.untrust") : strings.t("bluetooth.trust") })
+      out.push({ id: "panel", label: strings.t("bluetooth.settings") })
+    }
+    return out
   }
   // The surface only takes keyboard focus while a menu is open; give the key
   // catcher active focus then so Escape can close it.
   onSettingsMenuOpenChanged: {
     syncWifiScanner()
+    if (!settingsMenuOpen) closeSettingsContext()
     if (settingsMenuOpen) Qt.callLater(function() {
       if (keyCatcher) keyCatcher.forceActiveFocus()
     })
@@ -866,7 +951,7 @@ Item {
       return
     }
     if (!item.menu) return
-    if (settingsMenuOpen) settingsMenuOpen = false
+    if (settingsMenuOpen) closeSettingsMenu()
     resetTrayMenu()
     trayMenuOwner = item
     leaveTimer.stop()
@@ -1002,7 +1087,7 @@ Item {
       if (a.known !== b.known) return a.known ? -1 : 1
       return b.signal - a.signal
     })
-    return rows.slice(0, 6)
+    return rows
   }
   function wifiNetworkFor(ssid) {
     var nets = root.wifiDevice && root.wifiDevice.networks ? root.wifiDevice.networks.values : []
@@ -1033,6 +1118,10 @@ Item {
     on = on.concat(["--", row.ssid])
     Quickshell.execDetached(on)
   }
+  function forgetWifiNetwork(row) {
+    if (!row || row.ssid === "") return
+    Quickshell.execDetached(["omarchy-network-wifi", "forget", "--ssid", String(row.ssid)])
+  }
   function toggleWifiRadio() {
     Quickshell.execDetached(["omarchy-network-wifi", Networking.wifiEnabled ? "off" : "on"])
   }
@@ -1062,6 +1151,7 @@ Item {
         name: label,
         connected: !!d.connected,
         known: known,
+        trusted: !!(d.trusted || d.bonded),
         battery: d.batteryAvailable ? Number(d.battery) : -1
       })
     }
@@ -1070,7 +1160,7 @@ Item {
       if (a.known !== b.known) return a.known ? -1 : 1
       return a.name.localeCompare(b.name)
     })
-    return rows.slice(0, 6)
+    return rows
   }
   function bluetoothDeviceFor(address) {
     var list = Bluetooth.devices ? Bluetooth.devices.values : []
@@ -1082,6 +1172,14 @@ Item {
     if (!row || row.address === "") return
     var action = row.connected ? "disconnect" : (row.known ? "connect" : "pair")
     Quickshell.execDetached(["omarchy-bluetooth", action, "--", row.address])
+  }
+  function forgetBluetoothDevice(row) {
+    if (!row || row.address === "") return
+    Quickshell.execDetached(["omarchy-bluetooth", "forget", "--", String(row.address)])
+  }
+  function toggleBluetoothTrust(row) {
+    if (!row || row.address === "") return
+    Quickshell.execDetached(["omarchy-bluetooth", row.trusted ? "untrust" : "trust", "--", String(row.address)])
   }
   function toggleBluetoothRadio() {
     if (root.btAdapter) Quickshell.execDetached(["omarchy-bluetooth", root.btAdapter.enabled ? "off" : "on"])
@@ -1519,6 +1617,8 @@ Item {
         if (root.trayMenuOpen) {
           if (root.trayMenuDepth > 0) root.leaveTraySubmenu()
           else root.closeTrayMenu()
+        } else if (root.settingsContextOpen) {
+          root.closeSettingsContext()
         } else {
           root.closeSettingsMenu()
         }
@@ -1543,7 +1643,14 @@ Item {
       width: wide ? root.maxCardW + 2 * root.hoverMargin : pill.width
       height: wide ? root.topGap + root.maxCardH + root.hoverMargin : pill.y + pill.height
 
+      // Track the pointer on the window's content item, not on this sibling
+      // item: the card's own rows take hover events when they appear under the
+      // cursor, and a handler attached to hitZone stops seeing them. The
+      // content item is an ancestor of every child, so it always sees the
+      // pointer anywhere inside the window's input mask.
       HoverHandler {
+        id: islandHover
+        Component.onCompleted: parent = win.contentItem
         onHoveredChanged: {
           if (hovered) {
             leaveTimer.stop()
@@ -1635,8 +1742,8 @@ Item {
           }
           pill.vAcc += dy
           while (Math.abs(pill.vAcc) >= 120) {
-            // A menu owns the wheel: it scrolls its own list instead of the
-            // system volume.
+            // A menu owns the wheel: its own Flickable list scrolls instead of
+            // the system volume.
             if (root.settingsMenuOpen || root.trayMenuOpen) { pill.vAcc = 0; return }
             root.scrollVolume(pill.vAcc)
             pill.vAcc -= pill.vAcc > 0 ? 120 : -120
@@ -2684,6 +2791,7 @@ Item {
         // each icon opens its own section, and the close button or a click on
         // the same icon folds it away again.
         Item {
+          id: settingsMenuRoot
           x: 0; y: 0; width: parent.width; height: parent.height
           opacity: root.settingsMenuOpen ? 1 : 0
           visible: opacity > 0
@@ -2891,6 +2999,8 @@ Item {
           }
 
           // ---- Wi-Fi section: nearby and saved networks, connected first.
+          //      The list scrolls inside the card, so saved profiles are not
+          //      silently dropped when there are more than a few.
           Column {
             visible: root.settingsFocus === "wifi"
             x: 18; y: 54; width: parent.width - 36
@@ -2910,41 +3020,90 @@ Item {
                 color: root.dim; font.family: Style.font.family; font.pixelSize: 9
               }
             }
-            Repeater {
-              model: root.wifiNetworkRows
-              delegate: Rectangle {
-                required property var modelData
-                width: parent.width; height: 25; radius: 6
-                color: wifiRowMouse.containsMouse ? root.chip
-                  : (modelData.connected ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06) : "transparent")
-                Text {
-                  x: 6; width: 18
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: root.wifiSignalGlyph(modelData.signal); textFormat: Text.PlainText
-                  color: modelData.connected ? root.fg : root.dim
-                  font.family: Style.font.family; font.pixelSize: 13
-                }
-                Text {
-                  x: 30; width: parent.width - 128
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: modelData.ssid; textFormat: Text.PlainText
-                  elide: Text.ElideRight
-                  color: modelData.connected ? root.fg : root.dim
-                  font.family: Style.font.family; font.pixelSize: 11
-                }
-                Text {
-                  anchors { right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
-                  text: modelData.connected ? strings.t("wifi.connected")
-                    : (modelData.known ? strings.t("wifi.saved")
-                    : (modelData.secured ? "󰌾" : ""))
-                  textFormat: Text.PlainText
-                  color: root.dim; font.family: Style.font.family; font.pixelSize: 9
-                }
-                MouseArea {
-                  id: wifiRowMouse
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  onClicked: root.pressWifiRow(modelData)
+            Flickable {
+              id: wifiList
+              width: parent.width
+              height: Math.min(wifiColumn.implicitHeight, root.maxCardH - 54 - 16 - 8)
+              contentWidth: width
+              contentHeight: wifiColumn.implicitHeight
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+              flickableDirection: Flickable.VerticalFlick
+              interactive: contentHeight > height
+              Column {
+                id: wifiColumn
+                width: wifiList.width
+                spacing: 2
+                Repeater {
+                  model: root.wifiNetworkRows
+                  delegate: Rectangle {
+                    id: wifiRow
+                    required property var modelData
+                    width: parent.width; height: 25; radius: 6
+                    color: wifiRowMouse.containsMouse ? root.chip
+                      : (modelData.connected ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06) : "transparent")
+                    Text {
+                      x: 6; width: 18
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: root.wifiSignalGlyph(modelData.signal); textFormat: Text.PlainText
+                      color: modelData.connected ? root.fg : root.dim
+                      font.family: Style.font.family; font.pixelSize: 13
+                    }
+                    Text {
+                      x: 30; width: parent.width - 128
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: modelData.ssid; textFormat: Text.PlainText
+                      elide: Text.ElideRight
+                      color: modelData.connected ? root.fg : root.dim
+                      font.family: Style.font.family; font.pixelSize: 11
+                    }
+                    Text {
+                      anchors { right: parent.right; rightMargin: 28; verticalCenter: parent.verticalCenter }
+                      text: modelData.connected ? strings.t("wifi.connected")
+                        : (modelData.known ? strings.t("wifi.saved")
+                        : (modelData.secured ? "󰌾" : ""))
+                      textFormat: Text.PlainText
+                      color: root.dim; font.family: Style.font.family; font.pixelSize: 9
+                    }
+                    MouseArea {
+                      id: wifiRowMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      acceptedButtons: Qt.LeftButton | Qt.RightButton
+                      onClicked: function(mouse) {
+                        if (mouse.button === Qt.RightButton) {
+                          var p = wifiRow.mapToItem(settingsMenuRoot, 0, 0)
+                          root.openSettingsContext("wifi", modelData, p.x, p.y)
+                        } else {
+                          root.pressWifiRow(modelData)
+                        }
+                      }
+                    }
+                    // A visible handle for the same menu, so the extra actions
+                    // are discoverable without knowing to right-click.
+                    Rectangle {
+                      id: wifiMore
+                      width: 20; height: 20; radius: 10
+                      anchors { right: parent.right; rightMargin: 2; verticalCenter: parent.verticalCenter }
+                      color: wifiMoreMouse.containsMouse ? root.chip : "transparent"
+                      Text {
+                        anchors.centerIn: parent
+                        text: "⋯"; textFormat: Text.PlainText
+                        color: wifiMoreMouse.containsMouse ? root.fg : root.dim
+                        font.family: Style.font.family; font.pixelSize: 12
+                      }
+                      MouseArea {
+                        id: wifiMoreMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                          var p = wifiRow.mapToItem(settingsMenuRoot, 0, 0)
+                          root.openSettingsContext("wifi", modelData, p.x, p.y)
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -2960,6 +3119,8 @@ Item {
           }
 
           // ---- Bluetooth section: connected, paired and discovered devices.
+          //      Scrolling keeps every paired device reachable; right-click or
+          //      the trailing dots open connect/forget/trust actions.
           Column {
             visible: root.settingsFocus === "bluetooth"
             x: 18; y: 54; width: parent.width - 36
@@ -2981,43 +3142,90 @@ Item {
                 color: root.dim; font.family: Style.font.family; font.pixelSize: 9
               }
             }
-            Repeater {
-              model: root.bluetoothRows
-              delegate: Rectangle {
-                required property var modelData
-                width: parent.width; height: 25; radius: 6
-                color: btRowMouse.containsMouse ? root.chip
-                  : (modelData.connected ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06) : "transparent")
-                Text {
-                  x: 6; width: 18
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: modelData.connected ? "󰂱" : "󰂯"; textFormat: Text.PlainText
-                  color: modelData.connected ? root.fg : root.dim
-                  font.family: Style.font.family; font.pixelSize: 13
-                }
-                Text {
-                  x: 30; width: parent.width - 128
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: modelData.name; textFormat: Text.PlainText
-                  elide: Text.ElideRight
-                  color: modelData.connected ? root.fg : root.dim
-                  font.family: Style.font.family; font.pixelSize: 11
-                }
-                Text {
-                  anchors { right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
-                  text: modelData.connected
-                    ? (modelData.battery >= 0
-                      ? Commons.I18n.formatNumber(Math.round(modelData.battery * 100)) + "%"
-                      : strings.t("bluetooth.connected"))
-                    : (modelData.known ? strings.t("bluetooth.saved") : strings.t("bluetooth.availableOne"))
-                  textFormat: Text.PlainText
-                  color: root.dim; font.family: Style.font.family; font.pixelSize: 9
-                }
-                MouseArea {
-                  id: btRowMouse
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  onClicked: root.pressBluetoothRow(modelData)
+            Flickable {
+              id: btList
+              width: parent.width
+              height: Math.min(btColumn.implicitHeight, root.maxCardH - 54 - 16 - 8)
+              contentWidth: width
+              contentHeight: btColumn.implicitHeight
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+              flickableDirection: Flickable.VerticalFlick
+              interactive: contentHeight > height
+              Column {
+                id: btColumn
+                width: btList.width
+                spacing: 2
+                Repeater {
+                  model: root.bluetoothRows
+                  delegate: Rectangle {
+                    id: btRow
+                    required property var modelData
+                    width: parent.width; height: 25; radius: 6
+                    color: btRowMouse.containsMouse ? root.chip
+                      : (modelData.connected ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06) : "transparent")
+                    Text {
+                      x: 6; width: 18
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: modelData.connected ? "󰂱" : "󰂯"; textFormat: Text.PlainText
+                      color: modelData.connected ? root.fg : root.dim
+                      font.family: Style.font.family; font.pixelSize: 13
+                    }
+                    Text {
+                      x: 30; width: parent.width - 128
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: modelData.name; textFormat: Text.PlainText
+                      elide: Text.ElideRight
+                      color: modelData.connected ? root.fg : root.dim
+                      font.family: Style.font.family; font.pixelSize: 11
+                    }
+                    Text {
+                      anchors { right: parent.right; rightMargin: 28; verticalCenter: parent.verticalCenter }
+                      text: modelData.connected
+                        ? (modelData.battery >= 0
+                          ? Commons.I18n.formatNumber(Math.round(modelData.battery * 100)) + "%"
+                          : strings.t("bluetooth.connected"))
+                        : (modelData.known ? strings.t("bluetooth.saved") : strings.t("bluetooth.availableOne"))
+                      textFormat: Text.PlainText
+                      color: root.dim; font.family: Style.font.family; font.pixelSize: 9
+                    }
+                    MouseArea {
+                      id: btRowMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      acceptedButtons: Qt.LeftButton | Qt.RightButton
+                      onClicked: function(mouse) {
+                        if (mouse.button === Qt.RightButton) {
+                          var p = btRow.mapToItem(settingsMenuRoot, 0, 0)
+                          root.openSettingsContext("bluetooth", modelData, p.x, p.y)
+                        } else {
+                          root.pressBluetoothRow(modelData)
+                        }
+                      }
+                    }
+                    Rectangle {
+                      id: btMore
+                      width: 20; height: 20; radius: 10
+                      anchors { right: parent.right; rightMargin: 2; verticalCenter: parent.verticalCenter }
+                      color: btMoreMouse.containsMouse ? root.chip : "transparent"
+                      Text {
+                        anchors.centerIn: parent
+                        text: "⋯"; textFormat: Text.PlainText
+                        color: btMoreMouse.containsMouse ? root.fg : root.dim
+                        font.family: Style.font.family; font.pixelSize: 12
+                      }
+                      MouseArea {
+                        id: btMoreMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                          var p = btRow.mapToItem(settingsMenuRoot, 0, 0)
+                          root.openSettingsContext("bluetooth", modelData, p.x, p.y)
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -3029,6 +3237,69 @@ Item {
                 : strings.t("bluetooth.none")
               textFormat: Text.PlainText; wrapMode: Text.WordWrap
               color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+            }
+          }
+
+          // ---- Row action menu: right-click or the trailing dots on a
+          //      Wi-Fi/Bluetooth row. It floats over the list, so the card
+          //      keeps its height and does not jump under the pointer.
+          Item {
+            id: settingsContextLayer
+            visible: root.settingsContextOpen
+            z: 30
+            x: 0; y: 46; width: parent.width; height: parent.height - 46
+
+            // Click anywhere outside the action card to dismiss it. The header
+            // stays above this layer, so its close button still works.
+            MouseArea {
+              anchors.fill: parent
+              onClicked: root.closeSettingsContext()
+            }
+
+            Rectangle {
+              id: settingsContextCard
+              readonly property real menuW: 196
+              readonly property real menuH: settingsContextColumn.implicitHeight + 8
+              x: Math.max(8, Math.min(root.settingsContextX + 24, parent.width - menuW - 8))
+              y: Math.max(4, Math.min(root.settingsContextY - 46 + 27, parent.height - menuH - 8))
+              width: menuW
+              height: menuH
+              radius: 10
+              color: Qt.rgba(0, 0, 0, 0.94)
+              border.width: 1
+              border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.18)
+
+              Column {
+                id: settingsContextColumn
+                x: 4; y: 4; width: parent.width - 8
+                spacing: 0
+                Repeater {
+                  model: root.settingsContextActions
+                  delegate: Rectangle {
+                    required property var modelData
+                    width: parent.width; height: 28; radius: 6
+                    color: settingsContextRowMouse.containsMouse ? root.chip : "transparent"
+                    Text {
+                      anchors {
+                        left: parent.left; leftMargin: 10
+                        right: parent.right; rightMargin: 10
+                        verticalCenter: parent.verticalCenter
+                      }
+                      text: modelData.label; textFormat: Text.PlainText
+                      elide: Text.ElideRight
+                      color: modelData.danger ? root.urgent : root.fg
+                      font.family: Style.font.family; font.pixelSize: 11
+                    }
+                    MouseArea {
+                      id: settingsContextRowMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.settingsContextAction(modelData.id)
+                    }
+                  }
+                }
+              }
             }
           }
         }

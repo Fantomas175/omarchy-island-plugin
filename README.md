@@ -32,7 +32,9 @@ a fresh screenshot, media and a hovering cursor.
   Island, built from Omarchy's own live services: battery percentage, health,
   24-hour history and power profiles; nearby/saved Wi-Fi networks with a radio
   switch; paired and discovered Bluetooth devices with a radio switch and
-  on-demand scanning. These menus are not part of the page carousel.
+  on-demand scanning. Wi-Fi and Bluetooth rows scroll, and right-clicking a row
+  (or its trailing dots) opens connect/disconnect, forget, trust and settings
+  actions. These menus are not part of the page carousel.
 - Notification takeovers resolve a safe themed app icon, show up to two
   sender actions, open the default action from the notification text, and
   dismiss only that notification instead of clearing the whole queue.
@@ -58,11 +60,15 @@ Hover the Island and click the battery, Wi-Fi or Bluetooth shortcut in the
 top-right corner of the first card. Each icon opens its own section of the
 card: battery details and power profiles, the nearby Wi-Fi network list, or the
 Bluetooth device list. The controls card keeps only the output, microphone and
-display sliders, so those three controls are not repeated there. A menu never
-times out while the pointer is on it; move the pointer off the card to fold
-it, or press Escape, the close button, or the same shortcut. The stock power, network and Bluetooth bar widgets are not needed for
-these controls. Notification history remains owned by Omarchy's notification
-service.
+display sliders, so those three controls are not repeated there. Long network
+and device lists scroll with the wheel. Right-click a Wi-Fi or Bluetooth row,
+or click its trailing dots, for more: connect or disconnect, forget a saved
+network or paired device, trust or untrust a Bluetooth device, and jump to the
+stock Omarchy panel for that service. A menu never times out while the pointer
+is on it; move the pointer off the card to fold it, or press Escape, the close
+button, or the same shortcut. The stock power, network and Bluetooth bar widgets
+are not needed for these controls. Notification history remains owned by
+Omarchy's notification service.
 
 ## System tray
 
