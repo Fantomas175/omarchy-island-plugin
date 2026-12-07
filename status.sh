@@ -1,8 +1,13 @@
 #!/bin/bash
-# Polled by the island: recording, reminders and world clocks (timezones passed as arguments), as key=value lines.
+# Local status probe for the island's status row. Prints key=value lines.
+# Called every 30s with the configured world-clock timezones as arguments.
 if omarchy-capture-screenrecording --status >/dev/null 2>&1; then echo rec=1; else echo rec=0; fi
-echo "rem=$(omarchy-reminder show --json 2>/dev/null | grep -o '"count": *[0-9]*' | grep -o '[0-9]*$' | head -1)"
-for z in "$@"; do echo "tz=$(TZ=$z date +%H:%M)"; done
-echo "dnd=$(omarchy-shell notifications isDnd 2>/dev/null)"
-echo "night=$(omarchy toggle nightlight --status 2>/dev/null | grep -o '"enabled":[a-z]*' | cut -d: -f2)"
-echo "awake=$(omarchy toggle idle status 2>/dev/null | grep -o '"enabled":[a-z]*' | cut -d: -f2)"
+rem=$(omarchy-reminder show --json 2>/dev/null | sed -n 's/.*"count"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n1)
+echo "rem=${rem:-0}"
+dnd=$(omarchy-shell notifications isDnd 2>/dev/null)
+echo "dnd=${dnd:-off}"
+night=$(omarchy toggle nightlight --status 2>/dev/null | sed -n 's/.*"enabled"[[:space:]]*:[[:space:]]*\([a-z][a-z]*\).*/\1/p')
+echo "night=${night:-false}"
+awake=$(omarchy toggle idle status 2>/dev/null | sed -n 's/.*"enabled"[[:space:]]*:[[:space:]]*\([a-z][a-z]*\).*/\1/p')
+echo "awake=${awake:-false}"
+for zone in "$@"; do echo "tz=$(TZ=$zone date +%H:%M)"; done
