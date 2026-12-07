@@ -52,7 +52,9 @@ a fresh screenshot, media and a hovering cursor.
   the controls card hold it down, the hover zone extends past the bottom
   edge of the card, and losing the hover gets a 700ms grace before the tuck
   (page switches shrink the card under a parked cursor; the old 250ms folded
-  it before the cursor could follow).
+  it before the cursor could follow). While the card is open it also checks
+  the real pointer position, so a layer-shell hover that goes stale after a
+  click or a menu still folds on hover-out.
 
 ## Hidden menus
 
@@ -63,12 +65,16 @@ Bluetooth device list. The controls card keeps only the output, microphone and
 display sliders, so those three controls are not repeated there. Long network
 and device lists scroll with the wheel. Right-click a Wi-Fi or Bluetooth row,
 or click its trailing dots, for more: connect or disconnect, forget a saved
-network or paired device, trust or untrust a Bluetooth device, and jump to the
-stock Omarchy panel for that service. A menu never times out while the pointer
-is on it; move the pointer off the card to fold it, or press Escape, the close
-button, or the same shortcut. The stock power, network and Bluetooth bar widgets
-are not needed for these controls. Notification history remains owned by
-Omarchy's notification service.
+network or paired device, trust or untrust a Bluetooth device, and, when the
+stock panel's widget is on the bar, jump to that panel. Clicking a new secured
+Wi-Fi network asks for its passphrase in the card itself (with a username for
+enterprise networks) and connects in place, so adding a network does not depend
+on the bar's panel. The form replaces the list inside the same card, keeping the
+Island's shape. A menu never times out while the pointer is on it; move the
+pointer off the card to fold it, or press Escape, the close button, or the same
+shortcut. The stock power, network and Bluetooth bar widgets are not needed for
+these controls. Notification history remains owned by Omarchy's notification
+service.
 
 ## System tray
 

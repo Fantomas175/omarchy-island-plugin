@@ -77,7 +77,21 @@ Item {
     : (settings && settings.opacity !== undefined ? Math.max(0.3, Math.min(1, Number(settings.opacity))) : 0.7)
   function saveOpacity(v) {
     var entry = { id: pluginId }
-    for (var k in settings) if (k !== "id") entry[k] = settings[k]
+    // Merge the entry as it is on disk, not just the copy this service loaded
+    // at startup: the slider only owns "opacity" and must not drop lyrics,
+    // weather or clocks if it is used before the config has been read.
+    var merged = false
+    try {
+      var cfg = JSON.parse(configFile.text())
+      var list = cfg && Array.isArray(cfg.plugins) ? cfg.plugins : []
+      for (var i = 0; i < list.length; i++) {
+        if (!list[i] || list[i].id !== pluginId) continue
+        for (var k in list[i]) if (k !== "id") entry[k] = list[i][k]
+        merged = true
+        break
+      }
+    } catch (e) { /* fall back to the in-memory copy */ }
+    if (!merged) for (var k2 in settings) if (k2 !== "id") entry[k2] = settings[k2]
     entry.opacity = Math.round(v * 100) / 100
     settings = entry
     dragOpacity = -1
@@ -224,8 +238,18 @@ Item {
   property var settingsContextRow: null
   property real settingsContextX: 0
   property real settingsContextY: 0
+  // A new secured Wi-Fi network needs a passphrase before it can be saved.
+  // The prompt lives in the island instead of handing off to a bar panel that
+  // may not be present, so adding a network always works.
+  property bool wifiPromptOpen: false
+  property string wifiPromptSsid: ""
+  property string wifiPromptPassword: ""
+  property string wifiPromptIdentity: ""
+  property bool wifiPromptEnterprise: false
+  property bool wifiPromptBusy: false
+  property string wifiPromptError: ""
   property int page: 0               // hover card: 0 = now playing, 1 = controls, 2 = system, 3 = lyrics
-  readonly property bool expanded: hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen
+  readonly property bool expanded: hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen || wifiPromptOpen
   // Even a forgotten IPC expansion cannot pin the pill forever.
   Timer { id: forcedTimer; interval: 30000; onTriggered: root.forcedOpen = false }
   onForcedOpenChanged: if (forcedOpen) { forcedTimer.restart(); leaveTimer.stop() }
@@ -257,12 +281,49 @@ Item {
     // card the timer is stopped outright, so a menu never times out under you.
     interval: (root.settingsMenuOpen || root.trayMenuOpen) ? 700 : (root.expanded ? 500 : 250)
     onTriggered: {
+      // A connect attempt already in flight finishes even if the pointer
+      // wanders off; its exit handler folds the card if it is still outside.
+      if (root.wifiPromptOpen && root.wifiPromptBusy) return
       root.hovered = false
       root.forcedOpen = false
       // Hovering away is the natural way out of a menu, just like the card.
       if (root.settingsMenuOpen) root.closeSettingsMenu()
       if (root.trayMenuOpen) root.closeTrayMenu()
     }
+  }
+  // Layer-shell hover can go stale: after a menu, a panel or a click the
+  // compositor sometimes moves the pointer off the surface without sending a
+  // leave, so the island stays expanded until the pointer is clicked away and
+  // re-entered. While it is expanded, ask Hyprland where the pointer really is
+  // and start the normal leave grace when it has left the hover zone.
+  Process {
+    id: cursorPosProc
+    command: ["hyprctl", "-j", "cursorpos"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (!root.hovered) return
+        var px = NaN, py = NaN
+        try { var p = JSON.parse(text); px = Number(p.x); py = Number(p.y) } catch (e) { return }
+        if (!isFinite(px) || !isFinite(py) || !win.screen || win.width <= 0) return
+        // The layer surface is anchored top and horizontally centred; Qt does
+        // not know the compositor's surface origin, so derive it from the
+        // screen. Then compare against the same hover rectangle the mask uses.
+        var originX = win.screen.x + (win.screen.width - win.width) / 2
+        var originY = win.screen.y
+        var inside = px >= originX + hitZone.x && px <= originX + hitZone.x + hitZone.width
+          && py >= originY + hitZone.y && py <= originY + hitZone.y + hitZone.height
+        if (inside) leaveTimer.stop()
+        else if (!leaveTimer.running) leaveTimer.start()
+      }
+    }
+  }
+  Timer {
+    id: cursorPosWatch
+    interval: 300
+    repeat: true
+    running: root.hovered && root.autoHide
+    onTriggered: if (!cursorPosProc.running) cursorPosProc.running = true
   }
 
   // Pop open for a moment when the track changes.
@@ -563,6 +624,68 @@ Item {
   }
   onSettingsFocusChanged: { closeSettingsContext(); syncWifiScanner() }
 
+  // The passphrase goes in on stdin so it never shows up in the process list.
+  Process {
+    id: wifiConnectProc
+    property string pendingPassword: ""
+    property string errText: ""
+    stdinEnabled: true
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: wifiConnectProc.errText = text
+    }
+    onStarted: {
+      if (pendingPassword !== "") write(pendingPassword + "\n")
+      pendingPassword = ""
+    }
+    onExited: function(code) {
+      if (!root.wifiPromptBusy) return
+      // The pointer may have left while the attempt was running; do not leave
+      // the island pinned open once it is done.
+      if (!root.hovered) {
+        root.wifiPromptBusy = false
+        root.closeSettingsMenu()
+        return
+      }
+      if (code !== 0) {
+        // nmcli's secret errors are noisy and mention internals ("passwd-file"),
+        // so show one actionable line and keep the detail in the shell log.
+        console.warn("island: wifi connect failed:", String(errText || "").trim())
+        root.wifiConnectFailed()
+        return
+      }
+      // A zero exit alone is not proof that the radio landed on this network;
+      // confirm the active SSID before closing the form, so a connect that did
+      // nothing cannot look like success.
+      wifiVerifyProc.running = true
+    }
+  }
+  // The helper's exit status is only the first half of the answer: read the
+  // active connection back and compare it with the SSID that was requested.
+  Process {
+    id: wifiVerifyProc
+    property bool handled: false
+    command: ["omarchy-network-wifi", "status", "--json"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (wifiVerifyProc.handled) return
+        wifiVerifyProc.handled = true
+        var ok = false
+        try { ok = String(JSON.parse(text).ssid || "") === root.wifiPromptSsid } catch (e) {}
+        if (ok) root.wifiConnectSucceeded()
+        else root.wifiConnectFailed()
+      }
+    }
+    onExited: function(code) {
+      if (handled || code === 0) return
+      handled = true
+      root.wifiConnectFailed()
+    }
+    onRunningChanged: if (running) handled = false
+  }
+
   // ---- System glance: only sampled while the system card (page 2) is on screen.
   property var cpuHist: []
   property var netHist: []
@@ -690,6 +813,18 @@ Item {
       }
       return "not-found"
     }
+    // `prompt <ssid>` opens the passphrase prompt for a Wi-Fi network, for
+    // scripts and screenshots (the row click path is the same).
+    function prompt(ssid: string): string {
+      var rows = root.wifiNetworkRows
+      for (var i = 0; i < rows.length; i++) {
+        if (String(rows[i].ssid) === String(ssid || "")) {
+          root.openWifiPrompt(rows[i])
+          return root.wifiPromptOpen ? "open" : "closed"
+        }
+      }
+      return "not-found"
+    }
     // `panel wifi` (or the raw widget id, omarchy.network) opens that bar panel.
     function panel(name: string): string {
       var map = { wifi: "omarchy.network", network: "omarchy.network", bluetooth: "omarchy.bluetooth",
@@ -711,6 +846,8 @@ Item {
         panel: root.panelOpen, hovered: root.hovered, forced: root.forcedOpen,
         settingsMenu: root.settingsMenuOpen, settingsFocus: root.settingsFocus,
         settingsContext: root.settingsContextOpen, settingsKind: root.settingsContextKind,
+        wifiPrompt: root.wifiPromptOpen, wifiPromptSsid: root.wifiPromptSsid,
+        wifiPromptBusy: root.wifiPromptBusy, wifiPromptError: root.wifiPromptError,
         trayMenu: root.trayMenuOpen, trayTitle: root.trayMenuTitle, trayDepth: root.trayMenuDepth,
         tray: root.trayItems.map(function(t) { return String(t.id || "") }),
         zone: [Math.round(hitZone.x), Math.round(hitZone.y), Math.round(hitZone.width), Math.round(hitZone.height)],
@@ -778,6 +915,10 @@ Item {
   Timer { id: panelFold; interval: 600; onTriggered: root.hovered = false }
   onPanelOpenChanged: if (panelOpen && panelFold.running) { panelFold.stop(); hovered = false }
   function openPanel(id) {
+    // The stock panel only exists while its widget is placed on the bar. If it
+    // is not, summoning it does nothing and the fold below would just tuck the
+    // island for no reason.
+    if (!hasBarEntry(id)) return
     panelFold.restart()
     // The shell summons the widget's panel over IPC; it answers "unknown"
     // into its own log when the widget is gone, so a stale chip is harmless.
@@ -789,6 +930,7 @@ Item {
     if (settingsMenuOpen && settingsFocus === section) {
       settingsMenuOpen = false
       settingsContextOpen = false
+      if (wifiPromptOpen) closeWifiPrompt()
       return
     }
     settingsFocus = section
@@ -804,6 +946,84 @@ Item {
   function closeSettingsMenu() {
     settingsMenuOpen = false
     settingsContextOpen = false
+    if (wifiPromptOpen) closeWifiPrompt()
+  }
+  // ---- New secured network: ask for the passphrase inside the island.
+  function openWifiPrompt(row) {
+    if (!row || row.ssid === "") return
+    if (!settingsMenuOpen || settingsFocus !== "wifi") {
+      settingsFocus = "wifi"
+      settingsMenuOpen = true
+    }
+    closeSettingsContext()
+    wifiPromptSsid = String(row.ssid)
+    wifiPromptPassword = ""
+    wifiPromptIdentity = ""
+    wifiPromptEnterprise = !!row.enterprise
+    wifiPromptError = ""
+    wifiPromptBusy = false
+    wifiPromptOpen = true
+    leaveTimer.stop()
+    Qt.callLater(function() {
+      if (wifiPromptEnterprise && wifiIdentityInput) wifiIdentityInput.forceActiveFocus()
+      else if (wifiPasswordInput) wifiPasswordInput.forceActiveFocus()
+    })
+  }
+  function closeWifiPrompt() {
+    if (!wifiPromptOpen && !wifiConnectProc.running) return
+    wifiPromptOpen = false
+    wifiPromptPassword = ""
+    wifiPromptIdentity = ""
+    wifiPromptError = ""
+    wifiPromptBusy = false
+    // Cancel in-flight work and ignore any callback it already queued.
+    wifiVerifyProc.handled = true
+    if (wifiVerifyProc.running) wifiVerifyProc.running = false
+    if (wifiConnectProc.running) wifiConnectProc.running = false
+    Qt.callLater(function() {
+      if (root.settingsMenuOpen && keyCatcher) keyCatcher.forceActiveFocus()
+    })
+  }
+  function wifiConnectSucceeded() {
+    if (!wifiPromptOpen) return
+    wifiPromptBusy = false
+    wifiPromptOpen = false
+    wifiPromptPassword = ""
+    wifiPromptIdentity = ""
+    wifiPromptError = ""
+    // Keep the Wi-Fi menu open: the new network rises to the top.
+    menuTick++
+    Qt.callLater(function() {
+      if (settingsMenuOpen && keyCatcher) keyCatcher.forceActiveFocus()
+    })
+  }
+  function wifiConnectFailed() {
+    if (!wifiPromptOpen) return
+    wifiPromptBusy = false
+    wifiPromptError = strings.t("wifi.connectFailed")
+    Qt.callLater(function() { if (wifiPasswordInput) wifiPasswordInput.forceActiveFocus() })
+  }
+  function submitWifiPrompt() {
+    if (wifiPromptBusy || wifiPromptSsid === "") return
+    if (wifiPromptEnterprise && wifiPromptIdentity.trim() === "") {
+      wifiPromptError = strings.t("wifi.identityRequired")
+      if (wifiIdentityInput) wifiIdentityInput.forceActiveFocus()
+      return
+    }
+    if (wifiPromptPassword === "") {
+      wifiPromptError = strings.t("wifi.passwordRequired")
+      if (wifiPasswordInput) wifiPasswordInput.forceActiveFocus()
+      return
+    }
+    wifiPromptError = ""
+    wifiPromptBusy = true
+    var cmd = ["omarchy-network-wifi", "connect"]
+    if (root.wifiDevice && root.wifiDevice.name) cmd = cmd.concat(["--interface", root.wifiDevice.name])
+    if (wifiPromptEnterprise) cmd = cmd.concat(["--identity", wifiPromptIdentity.trim()])
+    cmd = cmd.concat(["--password-stdin", "--", wifiPromptSsid])
+    wifiConnectProc.pendingPassword = wifiPromptPassword
+    wifiConnectProc.command = cmd
+    wifiConnectProc.running = true
   }
   function openSettingsContext(kind, row, x, y) {
     if (!row) return
@@ -833,6 +1053,7 @@ Item {
     closeSettingsContext()
     if (action === "panel") {
       var panelId = kind === "wifi" ? "omarchy.network" : "omarchy.bluetooth"
+      if (!hasBarEntry(panelId)) return
       closeSettingsMenu()
       openPanel(panelId)
       return
@@ -853,13 +1074,15 @@ Item {
     if (settingsContextKind === "wifi") {
       out.push({ id: "toggle", label: row.connected ? strings.t("wifi.disconnect") : strings.t("wifi.connect") })
       if (row.known) out.push({ id: "forget", label: strings.t("wifi.forget"), danger: true })
-      out.push({ id: "panel", label: strings.t("wifi.settings") })
+      // Only offer the stock panel when its widget is actually on the bar;
+      // otherwise the action has nothing to open.
+      if (hasBarEntry("omarchy.network")) out.push({ id: "panel", label: strings.t("wifi.settings") })
     } else {
       out.push({ id: "toggle", label: row.connected ? strings.t("bluetooth.disconnect")
         : (row.known ? strings.t("bluetooth.connect") : strings.t("bluetooth.pair")) })
       if (row.known) out.push({ id: "forget", label: strings.t("bluetooth.forget"), danger: true })
       if (row.known) out.push({ id: "trust", label: row.trusted ? strings.t("bluetooth.untrust") : strings.t("bluetooth.trust") })
-      out.push({ id: "panel", label: strings.t("bluetooth.settings") })
+      if (hasBarEntry("omarchy.bluetooth")) out.push({ id: "panel", label: strings.t("bluetooth.settings") })
     }
     return out
   }
@@ -867,7 +1090,10 @@ Item {
   // catcher active focus then so Escape can close it.
   onSettingsMenuOpenChanged: {
     syncWifiScanner()
-    if (!settingsMenuOpen) closeSettingsContext()
+    if (!settingsMenuOpen) {
+      closeSettingsContext()
+      if (wifiPromptOpen) closeWifiPrompt()
+    }
     if (settingsMenuOpen) Qt.callLater(function() {
       if (keyCatcher) keyCatcher.forceActiveFocus()
     })
@@ -1079,7 +1305,8 @@ Item {
         connected: !!n.connected,
         known: !!n.known,
         signal: Number(n.signalStrength) || 0,
-        secured: root.wifiIsSecured(n.security)
+        secured: root.wifiIsSecured(n.security),
+        enterprise: n.security === WifiSecurityType.WpaEap || n.security === WifiSecurityType.Wpa2Eap
       })
     }
     rows.sort(function(a, b) {
@@ -1106,11 +1333,10 @@ Item {
       return
     }
     // Saved profiles and open networks connect straight from here. A new
-    // secured network needs a passphrase, so hand that one to the stock panel,
-    // which already owns the prompt and the secret handling.
+    // secured network needs a passphrase; ask for it in the island so adding a
+    // network does not depend on a bar panel being present.
     if (!row.known && row.secured) {
-      root.closeSettingsMenu()
-      root.openPanel("omarchy.network")
+      root.openWifiPrompt(row)
       return
     }
     var on = ["omarchy-network-wifi", "connect"]
@@ -1604,7 +1830,7 @@ Item {
     WlrLayershell.namespace: "maestro-island"
     // A hidden menu takes the keyboard so Escape can fold it away; the rest of
     // the time the surface asks for no focus and never interrupts typing.
-    WlrLayershell.keyboardFocus: (root.settingsMenuOpen || root.trayMenuOpen) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: (root.settingsMenuOpen || root.trayMenuOpen || root.wifiPromptOpen) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     // Only the hit zone takes input. Glow and tooltip are visual only.
     mask: Region { item: hitZone }
 
@@ -1612,9 +1838,11 @@ Item {
     Item {
       id: keyCatcher
       anchors.fill: parent
-      focus: root.settingsMenuOpen || root.trayMenuOpen
+      focus: (root.settingsMenuOpen || root.trayMenuOpen) && !root.wifiPromptOpen
       Keys.onEscapePressed: {
-        if (root.trayMenuOpen) {
+        if (root.wifiPromptOpen) {
+          root.closeWifiPrompt()
+        } else if (root.trayMenuOpen) {
           if (root.trayMenuDepth > 0) root.leaveTraySubmenu()
           else root.closeTrayMenu()
         } else if (root.settingsContextOpen) {
@@ -3002,7 +3230,7 @@ Item {
           //      The list scrolls inside the card, so saved profiles are not
           //      silently dropped when there are more than a few.
           Column {
-            visible: root.settingsFocus === "wifi"
+            visible: root.settingsFocus === "wifi" && !root.wifiPromptOpen
             x: 18; y: 54; width: parent.width - 36
             spacing: 2
             Item {
@@ -3115,6 +3343,122 @@ Item {
                 : strings.t("wifi.none")
               textFormat: Text.PlainText; wrapMode: Text.WordWrap
               color: root.dim; font.family: Style.font.family; font.pixelSize: 10
+            }
+          }
+
+          // ---- Passphrase form for a new secured network. It takes the
+          //      list's place inside the same card, so the island keeps its
+          //      shape instead of growing a second box over it.
+          Column {
+            visible: root.settingsFocus === "wifi" && root.wifiPromptOpen
+            x: 18; y: 54; width: parent.width - 36
+            spacing: 7
+
+            Text {
+              width: parent.width
+              text: strings.t("wifi.connectTitle").arg(root.wifiPromptSsid)
+              textFormat: Text.PlainText
+              elide: Text.ElideRight
+              color: root.fg; font.family: Style.font.family
+              font.pixelSize: 12; font.weight: Font.DemiBold
+            }
+
+            Text {
+              visible: root.wifiPromptEnterprise
+              text: strings.t("wifi.username"); textFormat: Text.PlainText
+              color: root.dim; font.family: Style.font.family; font.pixelSize: 9
+            }
+            Rectangle {
+              visible: root.wifiPromptEnterprise
+              width: parent.width; height: 28; radius: 7; color: root.chip
+              TextInput {
+                id: wifiIdentityInput
+                anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8
+                verticalAlignment: TextInput.AlignVCenter
+                color: root.fg; font.family: Style.font.family; font.pixelSize: 11
+                selectByMouse: true; clip: true
+                enabled: !root.wifiPromptBusy
+                text: root.wifiPromptIdentity
+                onTextChanged: root.wifiPromptIdentity = text
+                onAccepted: if (wifiPasswordInput) wifiPasswordInput.forceActiveFocus()
+                Keys.onEscapePressed: root.closeWifiPrompt()
+              }
+            }
+
+            Text {
+              text: strings.t("wifi.password"); textFormat: Text.PlainText
+              color: root.dim; font.family: Style.font.family; font.pixelSize: 9
+            }
+            Rectangle {
+              width: parent.width; height: 28; radius: 7; color: root.chip
+              TextInput {
+                id: wifiPasswordInput
+                anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8
+                verticalAlignment: TextInput.AlignVCenter
+                color: root.fg; font.family: Style.font.family; font.pixelSize: 11
+                selectByMouse: true; clip: true
+                enabled: !root.wifiPromptBusy
+                echoMode: TextInput.Password
+                text: root.wifiPromptPassword
+                onTextChanged: root.wifiPromptPassword = text
+                onAccepted: root.submitWifiPrompt()
+                Keys.onEscapePressed: root.closeWifiPrompt()
+              }
+            }
+
+            Text {
+              width: parent.width
+              visible: root.wifiPromptError !== ""
+              text: root.wifiPromptError
+              textFormat: Text.PlainText; wrapMode: Text.WordWrap
+              color: root.urgent; font.family: Style.font.family; font.pixelSize: 9
+            }
+
+            Item {
+              width: parent.width; height: 28
+              Row {
+                anchors.right: parent.right
+                spacing: 8
+
+                Rectangle {
+                  width: 84; height: 28; radius: 7
+                  color: wifiCancelMouse.containsMouse ? root.chip : "transparent"
+                  border.width: 1
+                  border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.16)
+                  Text {
+                    anchors.centerIn: parent
+                    text: strings.t("wifi.cancel"); textFormat: Text.PlainText
+                    color: root.dim; font.family: Style.font.family; font.pixelSize: 11
+                  }
+                  MouseArea {
+                    id: wifiCancelMouse
+                    anchors.fill: parent; hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.closeWifiPrompt()
+                  }
+                }
+
+                Rectangle {
+                  width: 92; height: 28; radius: 7
+                  color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b,
+                    root.wifiPromptBusy ? 0.35 : (wifiConnectMouse.containsMouse ? 0.9 : 0.75))
+                  Text {
+                    anchors.centerIn: parent
+                    text: root.wifiPromptBusy ? strings.t("wifi.connecting")
+                      : strings.t("wifi.connect")
+                    textFormat: Text.PlainText
+                    color: Qt.rgba(0, 0, 0, 0.9)
+                    font.family: Style.font.family; font.pixelSize: 11; font.weight: Font.DemiBold
+                  }
+                  MouseArea {
+                    id: wifiConnectMouse
+                    anchors.fill: parent; hoverEnabled: true
+                    enabled: !root.wifiPromptBusy
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.submitWifiPrompt()
+                  }
+                }
+              }
             }
           }
 
