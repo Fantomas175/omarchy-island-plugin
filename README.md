@@ -97,10 +97,14 @@ to `~/.config/hypr/bindings.lua` and reload Hyprland:
 o.rebind("SUPER + CTRL + P", "Battery", "omarchy-shell io.github.kushalmeghani1644.island menu battery")
 o.rebind("SUPER + CTRL + N", "Wi-Fi", "omarchy-shell io.github.kushalmeghani1644.island menu wifi")
 o.rebind("SUPER + CTRL + B", "Bluetooth", "omarchy-shell io.github.kushalmeghani1644.island menu bluetooth")
+o.bind("SUPER + CTRL + ALT + L", "Live lyrics", "omarchy-shell io.github.kushalmeghani1644.island lyrics")
 ```
 
-The menu opens without moving the mouse (the pill slides down for it), Escape
-folds it away, and pressing the same shortcut again toggles it closed.
+The service-menu shortcuts open without moving the mouse. Switching between
+them briefly returns to the compact pill before opening the new menu. The live
+lyrics shortcut opens the lyrics card with the card transition; it requires
+`"lyrics": true` in the plugin settings. Escape folds a service menu away, and
+pressing its shortcut again toggles it closed.
 
 ## Install
 

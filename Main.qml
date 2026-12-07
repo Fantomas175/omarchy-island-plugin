@@ -215,6 +215,9 @@ Item {
   property bool forcedOpen: false
   property bool settingsMenuOpen: false
   property string settingsFocus: "battery"
+  property string pendingSettingsFocus: "battery"
+  property bool menuSwitching: false
+  property bool pendingLyricsPage: false
   property bool settingsContextOpen: false
   property string settingsContextKind: ""
   property var settingsContextRow: null
@@ -228,8 +231,23 @@ Item {
   property bool wifiPromptBusy: false
   property string wifiPromptError: ""
   property int page: 0
-  readonly property bool expanded: hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen || wifiPromptOpen
+  readonly property bool expanded: !menuSwitching && (hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen || wifiPromptOpen)
   Timer { id: forcedTimer; interval: 30000; onTriggered: root.forcedOpen = false }
+  Timer {
+    id: settingsMenuSwitchTimer
+    interval: 350
+    onTriggered: {
+      root.settingsFocus = root.pendingSettingsFocus
+      root.menuSwitching = false
+      if (root.pendingLyricsPage) {
+        root.pendingLyricsPage = false
+        root.page = root.lyricsPage
+        root.forcedOpen = true
+      } else {
+        root.settingsMenuOpen = true
+      }
+    }
+  }
   onForcedOpenChanged: if (forcedOpen) { forcedTimer.restart(); leaveTimer.stop() }
 
   function showTakeover(kind, icon, title, body, value, ms) {
@@ -716,6 +734,7 @@ Item {
       root.toggleSettingsMenu(s)
       return root.settingsMenuOpen ? root.settingsFocus : "closed"
     }
+    function lyrics(): string { return root.openLyricsPage() }
     function preview(kind: string): string {
       var k = String(kind || "")
       if (k === "charging" || k === "plug") {
@@ -783,6 +802,8 @@ Item {
         wifi: root.wifiLabel, bt: root.btLabel, bright: Math.round(Math.max(0, root.brightVal) * 100), tucked: root.tucked, home: root.desktopEmpty, peek: root.peek,
         panel: root.panelOpen, hovered: root.hovered, forced: root.forcedOpen,
         settingsMenu: root.settingsMenuOpen, settingsFocus: root.settingsFocus,
+        menuSwitching: root.menuSwitching, pendingSettingsFocus: root.pendingSettingsFocus,
+        pendingLyricsPage: root.pendingLyricsPage, switchTimerRunning: settingsMenuSwitchTimer.running,
         settingsContext: root.settingsContextOpen, settingsKind: root.settingsContextKind,
         wifiPrompt: root.wifiPromptOpen, wifiPromptSsid: root.wifiPromptSsid,
         wifiPromptBusy: root.wifiPromptBusy, wifiPromptError: root.wifiPromptError,
@@ -849,10 +870,31 @@ Item {
   function toggleSettingsMenu(section) {
     if (section !== "battery" && section !== "wifi" && section !== "bluetooth") return
     if (trayMenuOpen) closeTrayMenu()
+    if (menuSwitching) {
+      pendingLyricsPage = false
+      pendingSettingsFocus = section
+      settingsMenuSwitchTimer.restart()
+      return
+    }
     if (settingsMenuOpen && settingsFocus === section) {
       settingsMenuOpen = false
       settingsContextOpen = false
       if (wifiPromptOpen) closeWifiPrompt()
+      return
+    }
+    if (settingsMenuOpen || (expanded && page === lyricsPage)) {
+      pendingLyricsPage = false
+      pendingSettingsFocus = section
+      settingsContextOpen = false
+      if (wifiPromptOpen) closeWifiPrompt()
+      menuSwitching = true
+      leaveTimer.stop()
+      settingsMenuOpen = false
+      hovered = false
+      peek = false
+      forcedOpen = false
+      page = 0
+      settingsMenuSwitchTimer.restart()
       return
     }
     settingsFocus = section
@@ -864,9 +906,35 @@ Item {
     leaveTimer.stop()
   }
   function closeSettingsMenu() {
+    settingsMenuSwitchTimer.stop()
+    menuSwitching = false
     settingsMenuOpen = false
     settingsContextOpen = false
     if (wifiPromptOpen) closeWifiPrompt()
+  }
+  function openLyricsPage() {
+    if (!lyricsEnabled) return "disabled"
+    if (trayMenuOpen) closeTrayMenu()
+    endTakeover()
+    if (settingsMenuOpen || menuSwitching) {
+      pendingLyricsPage = true
+      settingsContextOpen = false
+      if (wifiPromptOpen) closeWifiPrompt()
+      settingsMenuOpen = false
+      menuSwitching = true
+      leaveTimer.stop()
+      hovered = false
+      peek = false
+      forcedOpen = false
+      settingsMenuSwitchTimer.restart()
+    } else {
+      page = lyricsPage
+      forcedOpen = true
+      peek = false
+      peekTimer.stop()
+      leaveTimer.stop()
+    }
+    return "ok"
   }
 
   // ---- New secured network: ask for the passphrase inside the island.
@@ -1553,7 +1621,8 @@ Item {
     }
     return false
   }
-  readonly property bool tucked: autoHide && !desktopEmpty && takeover === "" && !expanded && !panelOpen
+  readonly property bool tucked: autoHide && !menuSwitching && !desktopEmpty
+    && takeover === "" && !expanded && !panelOpen
   function peekPop(ms) {
     peek = true
     peekTimer.interval = Math.max(1000, ms || 3000)
@@ -2339,7 +2408,10 @@ Item {
             height: 4; radius: 2; color: root.chip
             Rectangle {
               height: parent.height; radius: 2; color: root.fg
-              width: root.len > 0 ? parent.width * Math.min(1, root.pos / root.len) : 0
+              // Quickshell's MPRIS length is the remaining time for this
+              // player, so the full track duration is elapsed + remaining.
+              width: root.len > 0
+                ? parent.width * Math.max(0, Math.min(1, root.pos / (root.pos + root.len))) : 0
               Behavior on width { NumberAnimation { duration: Style.duration(220); easing.type: Easing.Linear } }
             }
             MouseArea {
@@ -2350,7 +2422,7 @@ Item {
               onClicked: function(mouse) {
                 var p = root.player
                 if (p && p.canSeek && p.positionSupported && root.len > 0) {
-                  p.position = root.len * Math.max(0, Math.min(1, mouse.x / width))
+                  p.position = (root.pos + root.len) * Math.max(0, Math.min(1, mouse.x / width))
                   root.syncPosition()
                 }
               }
@@ -2733,7 +2805,8 @@ Item {
 
           // ---- Battery section: level, readings, 24-hour chart, profiles.
           Rectangle {
-            visible: root.settingsFocus === "battery"
+            opacity: root.settingsFocus === "battery" ? 1 : 0
+            visible: opacity > 0.01
             x: 18; y: 56; width: parent.width - 36; height: 6; radius: 3
             color: root.chip
             Rectangle {
@@ -2743,7 +2816,8 @@ Item {
             }
           }
           Row {
-            visible: root.settingsFocus === "battery"
+            opacity: root.settingsFocus === "battery" ? 1 : 0
+            visible: opacity > 0.01
             x: 18; y: 74; width: parent.width - 36; height: 26
             spacing: 12
             Repeater {
@@ -2762,7 +2836,8 @@ Item {
             }
           }
           Item {
-            visible: root.settingsFocus === "battery"
+            opacity: root.settingsFocus === "battery" ? 1 : 0
+            visible: opacity > 0.01
             x: 18; y: 108; width: parent.width - 36; height: 12
             T { anchors.verticalCenter: parent.verticalCenter; text: strings.t("battery.history").toUpperCase(); font.pixelSize: 8 }
             T {
@@ -2775,7 +2850,8 @@ Item {
             }
           }
           Item {
-            visible: root.settingsFocus === "battery"
+            opacity: root.settingsFocus === "battery" ? 1 : 0
+            visible: opacity > 0.01
             x: 18; y: 124; width: parent.width - 36; height: 50
             Rectangle {
               anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
@@ -2803,9 +2879,14 @@ Item {
               }
             }
           }
-          T { visible: root.settingsFocus === "battery"; x: 18; y: 184; text: strings.t("battery.powerProfile").toUpperCase(); font.pixelSize: 8 }
+          T {
+            opacity: root.settingsFocus === "battery" ? 1 : 0
+            visible: opacity > 0.01
+            x: 18; y: 184; text: strings.t("battery.powerProfile").toUpperCase(); font.pixelSize: 8
+          }
           Row {
-            visible: root.settingsFocus === "battery"
+            opacity: root.settingsFocus === "battery" ? 1 : 0
+            visible: opacity > 0.01
             x: 18; y: 196; width: parent.width - 36; height: 20
             spacing: 6
             Repeater {
@@ -2833,7 +2914,8 @@ Item {
 
           // ---- Wi-Fi section: nearby and saved networks, connected first.
           Column {
-            visible: root.settingsFocus === "wifi" && !root.wifiPromptOpen
+            opacity: root.settingsFocus === "wifi" && !root.wifiPromptOpen ? 1 : 0
+            visible: opacity > 0.01
             x: 18; y: 54; width: parent.width - 36
             spacing: 2
             Item {
@@ -2892,7 +2974,8 @@ Item {
           // ---- Passphrase form for a new secured network. It replaces the list
           //      inside the same card, so the island keeps its shape.
           Column {
-            visible: root.settingsFocus === "wifi" && root.wifiPromptOpen
+            opacity: root.settingsFocus === "wifi" && root.wifiPromptOpen ? 1 : 0
+            visible: opacity > 0.01
             x: 18; y: 54; width: parent.width - 36
             spacing: 7
             T {
@@ -2984,7 +3067,8 @@ Item {
 
           // ---- Bluetooth section: connected, paired and discovered devices.
           Column {
-            visible: root.settingsFocus === "bluetooth"
+            opacity: root.settingsFocus === "bluetooth" ? 1 : 0
+            visible: opacity > 0.01
             x: 18; y: 54; width: parent.width - 36
             spacing: 2
             Item {
@@ -3241,11 +3325,11 @@ Item {
             x: 18; y: 30; width: parent.width - 36; height: parent.height - 56
             clip: true
             visible: root.hasSyncedLines
-            readonly property real lineH: 17
+            readonly property real lineH: 34
             Column {
               width: parent.width
               spacing: 4
-              y: lyricCard.height / 2 - lyricCard.lineH / 2 - root.lyricIndex * (lyricCard.lineH + 4)
+              y: lyricCard.height / 2 - lyricCard.lineH / 2 - root.lyricIndex * (lyricCard.lineH + spacing)
               Behavior on y { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
               Repeater {
                 model: root.hasSyncedLines ? root.lyrics.lines : []
@@ -3256,6 +3340,8 @@ Item {
                   width: parent ? parent.width : 0
                   height: lyricCard.lineH
                   verticalAlignment: Text.AlignVCenter
+                  wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                  maximumLineCount: 2
                   text: modelData.text
                   elide: Text.ElideRight
                   color: dist === 0 ? root.fg : root.dim
