@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.kushalmeghani1644.island",
   "name": "OmaIsland",
-  "version": "1.16.0",
+  "version": "1.17.0",
   "author": "Kushal Meghani",
   "description": "A Dynamic Island style pill for the Omarchy shell: media, battery/Wi-Fi/Bluetooth menus, system tray apps, notifications and live lyrics. A maintained fork of Island.",
   "kinds": [
