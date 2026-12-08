@@ -119,7 +119,7 @@ Item {
     if (!player) { pos = 0; len = 0; return }
     if (player.positionSupported) player.positionChanged()
     pos = player.position || 0
-    len = player.length || 0
+    len = player.lengthSupported ? (player.length || 0) : 0
   }
   Timer {
     interval: 1000
@@ -2022,7 +2022,10 @@ Item {
       // Seconds only while a card actually shows them; minutes when idle.
       SystemClock {
         id: clock
-        precision: root.expanded && root.takeover === "" && root.page === 0 ? SystemClock.Seconds : SystemClock.Minutes
+        // Seconds only for the big clock card; the compact clock on the media
+        // card (and the idle pill) is fine on minute precision.
+        precision: root.expanded && root.takeover === "" && root.page === 0 && !root.hasMedia
+          ? SystemClock.Seconds : SystemClock.Minutes
       }
       readonly property font baseFont: Qt.font({ family: Style.font.family, pixelSize: 13, bold: true })
 
@@ -2384,6 +2387,27 @@ Item {
               }
             }
           }
+
+          // A small clock keeps the time and date visible while a track plays.
+          // It tucks under the shortcut chips so the card still reads at a glance.
+          Item {
+            id: miniClock
+            anchors { right: parent.right; top: parent.top; topMargin: 30 }
+            width: Math.max(miniTime.implicitWidth, miniDate.implicitWidth)
+            height: miniTime.implicitHeight + miniDate.implicitHeight + 1
+            T {
+              id: miniTime
+              anchors { right: parent.right; top: parent.top }
+              text: Qt.formatTime(clock.date, "h:mm AP")
+              color: root.fg; font.pixelSize: 15; font.bold: true
+            }
+            T {
+              id: miniDate
+              anchors { right: parent.right; top: miniTime.bottom; topMargin: 1 }
+              text: Qt.formatDate(clock.date, "ddd, d MMM")
+              font.pixelSize: 10
+            }
+          }
         }
 
         // Seek bar with timestamps; click to seek where the player allows it.
@@ -2408,10 +2432,10 @@ Item {
             height: 4; radius: 2; color: root.chip
             Rectangle {
               height: parent.height; radius: 2; color: root.fg
-              // Quickshell's MPRIS length is the remaining time for this
-              // player, so the full track duration is elapsed + remaining.
+              // length is the full track duration, so the bar and the click
+              // target are both a plain fraction of it.
               width: root.len > 0
-                ? parent.width * Math.max(0, Math.min(1, root.pos / (root.pos + root.len))) : 0
+                ? parent.width * Math.max(0, Math.min(1, root.pos / root.len)) : 0
               Behavior on width { NumberAnimation { duration: Style.duration(220); easing.type: Easing.Linear } }
             }
             MouseArea {
@@ -2422,7 +2446,7 @@ Item {
               onClicked: function(mouse) {
                 var p = root.player
                 if (p && p.canSeek && p.positionSupported && root.len > 0) {
-                  p.position = (root.pos + root.len) * Math.max(0, Math.min(1, mouse.x / width))
+                  p.position = root.len * Math.max(0, Math.min(1, mouse.x / width))
                   root.syncPosition()
                 }
               }

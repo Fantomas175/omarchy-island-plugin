@@ -27,7 +27,9 @@ a fresh screenshot, media and a hovering cursor.
 - The notch became a floating pill with battery, Wi-Fi and Bluetooth quick
   controls. The idle pill keeps its clock, media pulse/title and status glyphs,
   but no longer shows the battery, Wi-Fi or Bluetooth icons; hovering opens the
-  card, whose top-right shortcuts lead to the hidden per-service menus.
+  card, whose top-right shortcuts lead to the hidden per-service menus. While a
+  track plays, a compact clock and date sit under those shortcuts so the card
+  still shows the time; the seek bar uses the player's full track length.
 - Clicking the battery, Wi-Fi or Bluetooth icon opens its own menu inside the
   Island, built from Omarchy's own live services: battery percentage, health,
   24-hour history and power profiles; nearby/saved Wi-Fi networks with a radio
