@@ -28,6 +28,13 @@ Item {
 
   readonly property string pluginId: manifest && manifest.id ? manifest.id : "io.github.kushalmeghani1644.island"
 
+  // Remote lookups run through fetch.sh, which stops curl at the byte budget
+  // and prints nothing for oversized responses, so the shell never buffers an
+  // unbounded response while lyrics or weather are enabled.
+  readonly property string fetchScript: Qt.resolvedUrl("fetch.sh").toString().replace("file://", "")
+  readonly property int lyricsMaxBytes: 524288
+  readonly property int weatherMaxBytes: 4096
+
   // Service plugins are handed no settings, so read this plugin's entry (and
   // the bar layout) from shell.json and follow edits to it.
   FileView {
@@ -151,12 +158,12 @@ Item {
     lyricsSerial++
     lyricsGetProc.mySerial = lyricsSerial
     lyricsGetProc.running = false
-    lyricsGetProc.command = ["curl", "-fsS", "--max-time", "10", "-A", root.lyricsUA,
-      "-H", "Accept: application/json",
+    lyricsGetProc.command = [root.fetchScript, String(root.lyricsMaxBytes),
       "https://lrclib.net/api/get?artist_name=" + encodeURIComponent(artist)
         + "&track_name=" + encodeURIComponent(title)
         + (player.trackAlbum ? "&album_name=" + encodeURIComponent(String(player.trackAlbum)) : "")
-        + (player.length ? "&duration=" + Math.round(player.length) : "")]
+        + (player.length ? "&duration=" + Math.round(player.length) : ""),
+      "-A", root.lyricsUA, "-H", "Accept: application/json"]
     lyricsGetProc.running = true
   }
   Timer { id: lyricsDebounce; interval: 800; onTriggered: root.fetchLyrics() }
@@ -174,10 +181,10 @@ Item {
     lyricsSerial++
     lyricsSearchProc.mySerial = lyricsSerial
     lyricsSearchProc.running = false
-    lyricsSearchProc.command = ["curl", "-fsS", "--max-time", "10", "-A", root.lyricsUA,
-      "-H", "Accept: application/json",
+    lyricsSearchProc.command = [root.fetchScript, String(root.lyricsMaxBytes),
       "https://lrclib.net/api/search?artist_name=" + encodeURIComponent(artist)
-        + "&track_name=" + encodeURIComponent(title)]
+        + "&track_name=" + encodeURIComponent(title),
+      "-A", root.lyricsUA, "-H", "Accept: application/json"]
     lyricsSearchProc.running = true
   }
   function handleSearchLyrics(text) {
@@ -573,7 +580,7 @@ Item {
   }
   Process {
     id: weatherProc
-    command: ["curl", "-fsS", "--max-time", "8", "https://wttr.in/?format=%t"]
+    command: [root.fetchScript, String(root.weatherMaxBytes), "https://wttr.in/?format=%t"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: { var t = text.trim(); if (t.length > 0 && t.length < 24 && t.indexOf("<") < 0) root.weather = t }
