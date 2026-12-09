@@ -149,13 +149,18 @@ omarchy plugin remove io.github.kushalmeghani1644.island    # disable and delete
 ```
 
 The shell's own toasts and notifications return as soon as the island is
-disabled. The plugin stores nothing outside `~/.config/omarchy/`. Removing it
-leaves its entry in `~/.config/omarchy/shell.json` (your opacity, clocks and
-weather settings); delete that entry by hand if you want it gone.
+disabled. Disabling also makes the shell drop the plugin's entry from
+`shell.json`; the plugin keeps the last settings it saw in
+`~/.local/state/omarchy/oma-island-settings.json` and writes them back when it
+is enabled again, so lyrics, weather, clocks and opacity survive the round
+trip. That cache holds nothing but those settings. `omarchy plugin remove`
+deletes the plugin folder and leaves the cache behind; delete
+`~/.local/state/omarchy/oma-island-settings.json` by hand if you want the
+settings gone.
 
 ## Settings
 
-The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edits to it without a restart:
+The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edits to it without a restart. Disabling and re-enabling the plugin keeps these values, even though the shell removes the entry on disable.
 
 ```json
 {

@@ -15,6 +15,7 @@ import qs.Commons as Commons
 import qs.Ui as Ui
 import "BatteryModel.js" as BatteryModel
 import "Lyrics.js" as Lyrics
+import "Settings.js" as Settings
 import "SystemModel.js" as SystemModel
 
 // OmaIsland: a Dynamic Island style pill. It idles as a clock, opens into
@@ -35,6 +36,22 @@ Item {
   readonly property int lyricsMaxBytes: 524288
   readonly property int weatherMaxBytes: 4096
 
+  // Disabling a plugin makes the shell drop its shell.json entry, so it comes
+  // back on re-enable with only an id: lyrics, weather, clocks and opacity are
+  // all gone. Cache the last values seen and put them back when they return.
+  readonly property string stateDir: {
+    var home = Quickshell.env("XDG_STATE_HOME")
+    if (!home) home = Quickshell.env("HOME") + "/.local/state"
+    return home
+  }
+  readonly property string settingsCachePath: stateDir + "/omarchy/oma-island-settings.json"
+  property var savedSettings: ({})
+  property bool savedSettingsReady: false
+  property var configEntry: null
+  property bool configReady: false
+  property int restoreAttempts: 0
+  onShellChanged: if (shell) root.reconcileSettings()
+
   // Service plugins are handed no settings, so read this plugin's entry (and
   // the bar layout) from shell.json and follow edits to it.
   FileView {
@@ -46,23 +63,91 @@ Item {
       try {
         var cfg = JSON.parse(text())
         var list = cfg && Array.isArray(cfg.plugins) ? cfg.plugins : []
-        root.settings = ({})
+        var entry = null
         for (var i = 0; i < list.length; i++)
-          if (list[i] && list[i].id === root.pluginId) { root.settings = list[i]; break }
+          if (list[i] && list[i].id === root.pluginId) { entry = list[i]; break }
+        root.configEntry = entry
+        root.configReady = true
+        root.reconcileSettings()
         var ids = ({})
         var layout = cfg && cfg.bar && cfg.bar.layout ? cfg.bar.layout : null
         if (layout) for (var section in layout) {
           var entries = layout[section]
           if (!Array.isArray(entries)) continue
           for (var j = 0; j < entries.length; j++) {
-            var entry = entries[j]
-            var eid = entry && typeof entry === "object" ? entry.id : entry
+            var barEntry = entries[j]
+            var eid = barEntry && typeof barEntry === "object" ? barEntry.id : barEntry
             if (typeof eid === "string" && eid !== "") ids[eid] = true
           }
         }
         root.barWidgetIds = ids
       } catch (e) { /* keep the last good settings while the file is mid-write */ }
     }
+  }
+  FileView {
+    id: settingsCache
+    path: root.settingsCachePath
+    watchChanges: true
+    atomicWrites: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      var parsed = null
+      if (text().trim()) {
+        try { parsed = JSON.parse(text()) } catch (e) { parsed = null }
+      }
+      root.savedSettings = Settings.isRecord(parsed) ? parsed : ({})
+      root.savedSettingsReady = true
+      root.reconcileSettings()
+    }
+    onLoadFailed: function(error) {
+      root.savedSettings = ({})
+      root.savedSettingsReady = true
+      root.reconcileSettings()
+    }
+    onSaveFailed: function(error) {
+      console.warn("OmaIsland: cannot save its settings cache:", FileViewError.toString(error))
+    }
+  }
+  // Merge the cache with shell.json, then write back whatever the entry lost.
+  // Waits for both files so the first read of either cannot look like a reset.
+  function reconcileSettings() {
+    if (!root.configReady || !root.savedSettingsReady) return
+    var result = Settings.fill(root.configEntry, root.savedSettings)
+    if (!Settings.equal(result.cache, root.savedSettings)) {
+      root.savedSettings = result.cache
+      root.saveSettingsCache()
+    }
+    root.settings = result.settings
+    if (!result.missing) return
+    root.restoreSettings(result.settings)
+  }
+  function saveSettingsCache() {
+    var next = JSON.stringify(root.savedSettings)
+    if (next === settingsCache.text()) return
+    settingsCache.setText(next)
+  }
+  function restoreSettings(effective) {
+    if (!root.shell || typeof root.shell.updateEntryInline !== "function") return
+    var entry = { id: root.pluginId }
+    for (var key in effective) entry[key] = effective[key]
+    var restored = false
+    try { restored = root.shell.updateEntryInline(root.pluginId, entry) === true }
+    catch (e) { restored = false }
+    // The enable write may still be in flight while the plugin loads; retry
+    // briefly rather than leaving shell.json with a bare id entry.
+    if (!restored && root.restoreAttempts < 4) {
+      root.restoreAttempts++
+      restoreRetry.restart()
+    } else {
+      root.restoreAttempts = 0
+    }
+  }
+  Timer {
+    id: restoreRetry
+    interval: 500
+    repeat: false
+    onTriggered: root.reconcileSettings()
   }
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -80,18 +165,7 @@ Item {
     : (settings && settings.opacity !== undefined ? Math.max(0.3, Math.min(1, Number(settings.opacity))) : 0.7)
   function saveOpacity(v) {
     var entry = { id: pluginId }
-    var merged = false
-    try {
-      var cfg = JSON.parse(configFile.text())
-      var list = cfg && Array.isArray(cfg.plugins) ? cfg.plugins : []
-      for (var i = 0; i < list.length; i++) {
-        if (!list[i] || list[i].id !== pluginId) continue
-        for (var k in list[i]) if (k !== "id") entry[k] = list[i][k]
-        merged = true
-        break
-      }
-    } catch (e) { /* fall back to the in-memory copy */ }
-    if (!merged) for (var k2 in settings) if (k2 !== "id") entry[k2] = settings[k2]
+    for (var k in settings) if (k !== "id") entry[k] = settings[k]
     entry.opacity = Math.round(v * 100) / 100
     settings = entry
     dragOpacity = -1
@@ -138,7 +212,7 @@ Item {
 
   // ---- Lyrics: off unless "lyrics": true. Each track is looked up once.
   readonly property bool lyricsEnabled: !!(settings && settings.lyrics === true)
-  readonly property string lyricsUA: "OmaIsland/1.16.0 (+https://github.com/KushalMeghani1644/OmaIsland)"
+  readonly property string lyricsUA: "OmaIsland/1.17.1 (+https://github.com/KushalMeghani1644/OmaIsland)"
   property var lyrics: null
   property int lyricsSerial: 0
   readonly property int lyricsPage: 3
