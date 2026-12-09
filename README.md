@@ -49,6 +49,11 @@ a fresh screenshot, media and a hovering cursor.
 - System tray apps get a row of icons on the controls card: left-click for the
   app's primary action, middle-click for its secondary action, and right-click
   for the app's own menu inside the Island.
+- A full launcher in the pill: Super+Space turns the Island into a search
+  field for applications, Omarchy commands, files and folders, and the web.
+  Results are keyboard-navigable (arrows, Tab, Enter, Escape) and launch apps,
+  open paths in the default app, or open addresses and searches in the default
+  browser.
 - Two-finger horizontal swipes and horizontal wheel scroll turn pages.
 - The pill no longer tucks away while you are using it: panels opened from
   the controls card hold it down, the hover zone extends past the bottom
@@ -96,6 +101,7 @@ Omarchy's stock panel shortcuts can open these menus instead. Add the rebinds
 to `~/.config/hypr/bindings.lua` and reload Hyprland:
 
 ```lua
+o.rebind("SUPER + SPACE", "Island launcher", "omarchy-shell io.github.kushalmeghani1644.island launcher")
 o.rebind("SUPER + CTRL + P", "Battery", "omarchy-shell io.github.kushalmeghani1644.island menu battery")
 o.rebind("SUPER + CTRL + N", "Wi-Fi", "omarchy-shell io.github.kushalmeghani1644.island menu wifi")
 o.rebind("SUPER + CTRL + B", "Bluetooth", "omarchy-shell io.github.kushalmeghani1644.island menu bluetooth")
@@ -108,6 +114,49 @@ lyrics shortcut opens the lyrics card with the card transition. Live lyrics
 are on by default; set `"lyrics": false` in the plugin settings to turn them
 off. Escape folds a service menu away, and
 pressing its shortcut again toggles it closed.
+
+`SUPER + SPACE` replaces Omarchy's launcher: the Island widens into a search
+field, and pressing it again (or Escape) closes it. The IPC commands are
+`launcher` to toggle and `search <query>` to open with text already filled in.
+
+## Launcher
+
+Super+Space turns the Island into a launcher. It searches these sources
+together:
+
+- **Apps** from the same desktop entries the Omarchy launcher and dock use,
+  ranked by name prefix, acronym and keywords. Enter launches the highlighted
+  app through `uwsm-app`; terminal apps use `omarchy-launch-tui`.
+- **Omarchy commands** from `omarchy commands --json`, so the command list
+  follows the installed Omarchy version instead of a hard-coded list. Search a
+  command name or its description and press Enter to run that Omarchy route.
+  Commands with required arguments are omitted because the launcher does not
+  prompt for them. Install routes open in the default terminal so interactive
+  prompts and sudo can work.
+- **Omarchy menus** from Omarchy's own `omarchy-menu.jsonc` tree, including
+  nested Install, Remove, Setup, Appearance, Trigger, Update, Learn and System
+  entries. Search a menu or option by its full path, label, alias or
+  description. Menus open and navigate inside Island; submenu providers,
+  translations, hardware and region conditions, checked state and disabled
+  state come from Omarchy's own menu model. Actions use the action attached to
+  the selected Omarchy menu item.
+- **Files and folders** under your home directory, matched case-insensitively
+  by name; hidden files and folders are skipped by default. Search uses `fd`
+  when available and falls back to `find`, excludes caches, build directories
+  and VCS metadata, and stops after two seconds. Enter opens the highlighted
+  path with `xdg-open`, which uses your configured default file manager for
+  folders. Type a path such as `~/Downloads/report` to search within that
+  directory; typing an existing path also offers it directly to open.
+- **The web.** A bare word or phrase offers a DuckDuckGo search; something that
+  looks like a host (`example.com`, `localhost:3000`, `https://…`) offers the
+  address itself. Both open in the default browser through
+  `omarchy launch browser`.
+
+Type to filter; `↑`/`↓`, `PageUp`/`PageDown` and `Tab`/`Shift+Tab` move the
+selection, `Enter` opens it, and `Esc` closes the launcher. The footer shows the
+result count and whether the file search is still running. Apps are listed
+alphabetically when the field is empty. Clicking a row opens it; hovering a row
+selects it.
 
 ## Install
 
@@ -191,8 +240,10 @@ OmaIsland relies on the tools that ship with Omarchy: `omarchy` /
 the `omarchy-network-wifi`, `omarchy-bluetooth`, `omarchy-brightness-display`,
 `omarchy-capture-screenrecording`, `omarchy-reminder` and `omarchy-toggle`
 helpers. It uses Quickshell's Qt 6 QML modules for media, networking, Bluetooth,
-UPower, PipeWire and the system tray. No extra packages, binaries or services
-are installed.
+UPower, PipeWire and the system tray. The launcher uses `fd` for fast file
+name search when it is installed (it ships with Omarchy) and falls back to
+POSIX `find`; `xdg-open` and `gtk-launch` come with the desktop. No extra
+packages, binaries or services are installed.
 
 ## Privacy and network
 
@@ -202,14 +253,18 @@ artist) is sent to `https://lrclib.net` for the first lookup; set
 and hits `https://wttr.in`. The status script runs local
 commands only (`pactl`, `fuser`, `omarchy ...`) to read mic, camera, recording,
 reminder and toggle state. Battery history is read from Omarchy's local
-`~/.local/state/omarchy/battery/usage.json` file.
+`~/.local/state/omarchy/battery/usage.json` file. Launcher file search runs
+locally and reads only path names; a web search or typed address opens in your
+default browser, so the query or address goes to DuckDuckGo (or the site you
+typed). Omarchy command suggestions come from the local
+`omarchy commands --json` output. Nothing is sent while the launcher is closed.
 
 ## Validation
 
 ```sh
 omarchy plugin validate .
-/usr/lib/qt6/bin/qmllint -I /usr/share/omarchy/shell Main.qml BatteryModel.js
-node --test tests/battery-model.test.js
+/usr/lib/qt6/bin/qmllint -I /usr/share/omarchy/shell Main.qml BatteryModel.js LauncherModel.js
+node --test tests/
 ```
 
 ## License

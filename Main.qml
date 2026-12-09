@@ -14,9 +14,11 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui as Ui
 import "BatteryModel.js" as BatteryModel
+import "LauncherModel.js" as LauncherModel
 import "Lyrics.js" as Lyrics
 import "Settings.js" as Settings
 import "SystemModel.js" as SystemModel
+import "/usr/share/omarchy/shell/plugins/menu/MenuModel.js" as OmarchyMenuModel
 
 // OmaIsland: a Dynamic Island style pill. It idles as a clock, opens into
 // now-playing, controls, system and lyrics cards, and takes over briefly for
@@ -33,6 +35,8 @@ Item {
   // and prints nothing for oversized responses, so the shell never buffers an
   // unbounded response while lyrics or weather are enabled.
   readonly property string fetchScript: Qt.resolvedUrl("fetch.sh").toString().replace("file://", "")
+  readonly property string searchScript: Qt.resolvedUrl("search.sh").toString().replace("file://", "")
+  readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property int lyricsMaxBytes: 524288
   readonly property int weatherMaxBytes: 4096
 
@@ -172,6 +176,9 @@ Item {
     if (shell && typeof shell.updateEntryInline === "function") shell.updateEntryInline(entry.id, entry)
   }
   readonly property color bodyColor: Qt.rgba(0, 0, 0, bodyOpacity)
+  // The launcher is a working surface, so it keeps a readable backdrop even
+  // when the pill itself is set fairly transparent.
+  readonly property color surfaceColor: launcherOpen ? Qt.rgba(0, 0, 0, Math.max(0.93, bodyOpacity)) : bodyColor
   readonly property color chip: Qt.rgba(fg.r, fg.g, fg.b, 0.12)
 
   // ---- Media
@@ -312,7 +319,45 @@ Item {
   property bool wifiPromptBusy: false
   property string wifiPromptError: ""
   property int page: 0
-  readonly property bool expanded: !menuSwitching && (hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen || wifiPromptOpen)
+  // Launcher: the pill becomes a search field for apps, files, folders and
+  // the web. Opened by Super+Space through the `launcher` IPC command.
+  property bool launcherOpen: false
+  property string launcherQuery: ""
+  property int launcherIndex: 0
+  property bool launcherSearching: false
+  property var launcherFileResults: []
+  property var launcherCommands: []
+  property bool launcherCommandsLoaded: false
+  property var launcherMenuBaseItems: []
+  property var launcherMenuExtensionItems: []
+  property bool launcherMenuBaseLoaded: false
+  property bool launcherMenuExtensionLoaded: false
+  property bool launcherMenuLanguageLoaded: false
+  property bool launcherMenuCatalogLoaded: false
+  property string launcherMenuLanguage: "en"
+  property var launcherMenuCatalog: ({})
+  property bool launcherMenuLoaded: false
+  property bool launcherMenuView: false
+  property string launcherMenuMode: "menu"
+  property string launcherMenuActive: "root"
+  property var launcherMenuStack: []
+  property var launcherMenuItemsById: ({})
+  property var launcherMenuItemOrder: []
+  property var launcherMenuWhen: ({})
+  property var launcherMenuChecked: ({})
+  property var launcherMenuDisabled: ({})
+  property bool launcherMenuGuardsReady: false
+  property bool launcherMenuGuardsPending: false
+  property bool launcherMenuAltHeld: false
+  property var launcherMenuProvidersLoaded: ({})
+  property var launcherMenuProviderQueue: []
+  property var launcherKeybindings: []
+  property bool launcherKeybindingsLoaded: false
+  property var launcherSearchProc: null
+  property int launcherSearchSerial: 0
+  readonly property real launcherWidth: root.launcherMenuView ? 520 : 640
+  readonly property real launcherHeight: root.launcherMenuView ? 500 : 420
+  readonly property bool expanded: !menuSwitching && (hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen || wifiPromptOpen || launcherOpen)
   Timer { id: forcedTimer; interval: 30000; onTriggered: root.forcedOpen = false }
   Timer {
     id: settingsMenuSwitchTimer
@@ -333,7 +378,7 @@ Item {
 
   function showTakeover(kind, icon, title, body, value, ms) {
     // Nothing takes the pill from under the cursor; the card already shows it.
-    if (hovered || forcedOpen || settingsMenuOpen || trayMenuOpen) return
+    if (hovered || forcedOpen || settingsMenuOpen || trayMenuOpen || launcherOpen) return
     takeover = kind; tIcon = icon; tTitle = title; tBody = body; tValue = value
     if (kind !== "notif") { tHasAction = false; keepToast = false }
     takeTimer.interval = ms
@@ -426,7 +471,7 @@ Item {
     var s = nStrings
     if (s[0] === "omarchy-action" || (s[2] === "" && s[3] === "")) return
     if (stDnd) return
-    if (hovered || forcedOpen || settingsMenuOpen || trayMenuOpen) return
+    if (hovered || forcedOpen || settingsMenuOpen || trayMenuOpen || launcherOpen) return
     tAppName = BatteryModel.notificationText(s[0], 128)
     tIcon = BatteryModel.safeIconName(s[1])
     notificationActions = BatteryModel.notificationActions(nActions)
@@ -667,6 +712,10 @@ Item {
   Component.onCompleted: {
     sudoProc.running = true
     if (!shotProc.running) shotProc.running = true
+    // Fetch Omarchy's command catalog before the launcher is opened: scanning
+    // the installed command metadata takes long enough to otherwise show only
+    // file and web results during the first search.
+    if (!launcherCommandsProc.running) launcherCommandsProc.running = true
   }
   function syncWifiScanner() {
     if (wifiDevice) wifiDevice.scannerEnabled = hovered || (settingsMenuOpen && settingsFocus === "wifi")
@@ -816,6 +865,14 @@ Item {
       return root.settingsMenuOpen ? root.settingsFocus : "closed"
     }
     function lyrics(): string { return root.openLyricsPage() }
+    function launcher(): string {
+      root.toggleLauncher()
+      return root.launcherOpen ? "open" : "closed"
+    }
+    function search(query: string): string {
+      root.openLauncher(String(query || ""))
+      return "ok"
+    }
     function preview(kind: string): string {
       var k = String(kind || "")
       if (k === "charging" || k === "plug") {
@@ -887,7 +944,11 @@ Item {
         pendingLyricsPage: root.pendingLyricsPage, switchTimerRunning: settingsMenuSwitchTimer.running,
         settingsContext: root.settingsContextOpen, settingsKind: root.settingsContextKind,
         wifiPrompt: root.wifiPromptOpen, wifiPromptSsid: root.wifiPromptSsid,
-        wifiPromptBusy: root.wifiPromptBusy, wifiPromptError: root.wifiPromptError,
+         wifiPromptBusy: root.wifiPromptBusy, wifiPromptError: root.wifiPromptError,
+         launcher: root.launcherOpen, launcherQuery: root.launcherQuery,
+         launcherIndex: root.launcherIndex, launcherResults: root.launcherResults.length,
+         launcherSearching: root.launcherSearching,
+        launcherFiles: root.launcherFileResults.length,
         trayMenu: root.trayMenuOpen, trayTitle: root.trayMenuTitle, trayDepth: root.trayMenuDepth,
         tray: root.trayItems.map(function(t) { return String(t.id || "") }),
         zone: [Math.round(hitZone.x), Math.round(hitZone.y), Math.round(hitZone.width), Math.round(hitZone.height)],
@@ -914,6 +975,911 @@ Item {
   function launch(cmd) {
     hovered = false
     Quickshell.execDetached(["sh", "-c", "sleep 0.4; exec \"$@\"", "sh"].concat(cmd))
+  }
+
+  // ---- Launcher: one field for applications, files/folders and the web.
+  //      Omarchy's menu tree and apps are live sources; files come from
+  //      search.sh on a short debounce; the last row searches the web.
+  readonly property var launcherResults: {
+    var query = root.launcherQuery.trim()
+    if (root.launcherMenuView) return root.embeddedMenuResults(query)
+    var out = []
+    var apps = DesktopEntries.applications ? DesktopEntries.applications.values : []
+    var appLibrary = root.shell ? root.shell.appLibrary : null
+    var matches = LauncherModel.rankApps(apps, query, query === "" ? 10 : 6,
+      appLibrary && typeof appLibrary.isHiddenEntry === "function"
+        ? function(entry) { return appLibrary.isHiddenEntry(entry) } : null)
+    for (var i = 0; i < matches.length; i++) {
+      var entry = matches[i]
+      out.push({
+        key: "app:" + String(entry.id || ""),
+        kind: "app",
+        title: String(entry.name || entry.id || ""),
+        subtitle: String(entry.genericName || entry.comment || strings.t("launcher.application")),
+        icon: String(entry.icon || ""),
+        entry: entry
+      })
+    }
+    if (query === "") {
+      out.push({
+        key: "menu-root",
+        kind: "menu-root",
+        title: strings.t("launcher.omarchyMenu"),
+        subtitle: strings.t("launcher.omarchyMenuHint"),
+        glyph: "󰍜",
+        menuId: "root"
+      })
+      return out
+    }
+
+    if (LauncherModel.queryHasWord(query, "menu") || query.trim().toLowerCase() === "omarchy") {
+      out.unshift({
+        key: "menu-root",
+        kind: "menu-root",
+        title: strings.t("launcher.omarchyMenu"),
+        subtitle: strings.t("launcher.omarchyMenuHint"),
+        glyph: "󰍜",
+        menuId: "root"
+      })
+    }
+
+    var menuItems = root.rankLauncherMenuMatches(query, 8)
+    for (var m = 0; m < menuItems.length; m++) {
+      var menuMatch = menuItems[m]
+      out.push({
+        key: "menu-entry:" + String(menuMatch.row.itemId),
+        kind: "menu-entry",
+        title: menuMatch.row.path,
+        subtitle: menuMatch.row.detail || menuMatch.entry.description || strings.t("launcher.omarchyMenuHint"),
+        glyph: menuMatch.row.icon || menuMatch.entry.icon
+          || (menuMatch.entry.kind === "action" ? "󰐊" : "󰍜"),
+        iconFont: menuMatch.row.iconFont || menuMatch.entry.iconFont || "",
+        appIcon: menuMatch.row.appIcon || "",
+        menuId: menuMatch.entry.id,
+        menuRow: menuMatch.row
+      })
+    }
+
+    var commands = LauncherModel.rankCommands(root.launcherCommands, query, 6)
+    for (var c = 0; c < commands.length; c++) {
+      var command = commands[c]
+      out.push({
+        key: "command:" + String(command.route),
+        kind: "command",
+        title: String(command.route),
+        subtitle: String(command.summary || "") + (command.args ? " · " + command.args : ""),
+        glyph: "󰆍",
+        command: command
+      })
+    }
+
+    if (LauncherModel.isUrl(query)) {
+      var address = LauncherModel.normalizeUrl(query)
+      out.unshift({
+        key: "url:" + address,
+        kind: "url",
+        title: address,
+        subtitle: strings.t("launcher.openAddress"),
+        glyph: "󰖟",
+        url: address
+      })
+    }
+
+    var files = root.launcherFileResults || []
+    for (var j = 0; j < files.length && j < 8; j++) {
+      var file = files[j]
+      out.push({
+        key: (file.isDir ? "folder:" : "file:") + file.path,
+        kind: file.isDir ? "folder" : "file",
+        title: file.title,
+        subtitle: file.subtitle,
+        glyph: file.isDir ? "󰉋" : "󰈔",
+        path: file.path
+      })
+    }
+
+    if (query.indexOf("/") < 0 && query.indexOf("~") !== 0) {
+      out.push({
+        key: "web:search",
+        kind: "web",
+        title: strings.t("launcher.webSearch").arg(query),
+        subtitle: strings.t("launcher.webHint"),
+        glyph: "󰖟",
+        url: LauncherModel.searchUrl(query)
+      })
+    }
+    return out
+  }
+
+  function rankLauncherMenuMatches(query, limit) {
+    var out = []
+    if (!root.launcherMenuGuardsReady || !root.launcherMenuItemsById) return out
+    var needle = String(query || "").trim()
+    if (!needle) return out
+    var active = root.launcherMenuView ? root.launcherMenuActive : "root"
+    for (var i = 0; i < root.launcherMenuItemOrder.length; i++) {
+      var entry = root.launcherMenuItemsById[root.launcherMenuItemOrder[i]]
+      if (!entry || entry.id === "root"
+          || !OmarchyMenuModel.isDescendantOf(root.launcherMenuItemsById, entry.id, active)) continue
+      var visible = OmarchyMenuModel.isVisible(root.launcherMenuItemsById,
+        root.launcherMenuItemOrder, root.launcherMenuWhen, entry)
+      if (!visible || OmarchyMenuModel.isDisabled(root.launcherMenuDisabled, entry)
+          || !OmarchyMenuModel.matchesQuery(entry, needle, true)) continue
+      var detail = OmarchyMenuModel.parentPathFor(root.launcherMenuItemsById, entry.id)
+      var row = OmarchyMenuModel.displayRow(root.launcherMenuItemsById,
+        root.launcherMenuItemOrder, root.launcherMenuChecked,
+        root.launcherMenuDisabled, entry, detail,
+        OmarchyMenuModel.searchScore(root.launcherMenuItemsById, entry, needle), "")
+      out.push({ entry: entry, row: row })
+    }
+    out.sort(function(a, b) {
+      if (a.row.score !== b.row.score) return a.row.score - b.row.score
+      return String(a.row.path).localeCompare(String(b.row.path))
+    })
+    return out.slice(0, Math.max(0, Number(limit) || 0))
+  }
+
+  function embeddedMenuResults(query) {
+    if (root.launcherMenuMode === "keybindings") {
+      if (!root.launcherKeybindingsLoaded) return [{
+        key: "menu:keybindings-loading", kind: "menu-info",
+        title: strings.t("launcher.keybindingsLoading"), subtitle: "", glyph: "󰔟"
+      }]
+      var keybindings = []
+      var keyQuery = String(query || "").trim().toLowerCase()
+      for (var k = 0; k < root.launcherKeybindings.length; k++) {
+        var binding = root.launcherKeybindings[k]
+        if (keyQuery && String(binding.label || "").toLowerCase().indexOf(keyQuery) < 0) continue
+        keybindings.push({
+          key: "keybinding:" + k, kind: "menu-keybinding",
+          title: binding.label, subtitle: strings.t("launcher.keybindingRun"),
+          glyph: "󰌌", keybinding: binding
+        })
+      }
+      return keybindings
+    }
+    if (!root.launcherMenuGuardsReady) {
+      return [{
+        key: "menu:loading",
+        kind: "menu-info",
+        title: strings.t("launcher.omarchyMenuLoading"),
+        subtitle: "",
+        glyph: "󰔟"
+      }]
+    }
+    var out = []
+    var active = root.launcherMenuItemsById[root.launcherMenuActive]
+      ? root.launcherMenuActive : "root"
+    if (query) {
+      var matches = root.rankLauncherMenuMatches(query, 80)
+      for (var m = 0; m < matches.length; m++) {
+        var found = matches[m]
+        out.push({
+          key: "menu-row:" + found.entry.id,
+          kind: "menu-row",
+          title: found.row.label,
+          subtitle: found.row.detail || found.entry.description || found.row.path,
+          glyph: found.row.icon || (found.entry.kind === "menu" ? "󰍜" : "󰐊"),
+          iconFont: found.row.iconFont || "",
+          appIcon: found.row.appIcon || "",
+          childCount: found.row.childCount,
+          menuId: found.entry.id,
+          menuEntry: found.entry,
+          disabled: found.row.disabled
+        })
+      }
+      return out
+    }
+
+    var altIds = OmarchyMenuModel.altVariantIds(root.launcherMenuItemsById, root.launcherMenuItemOrder)
+    for (var i = 0; i < root.launcherMenuItemOrder.length; i++) {
+      var entry = root.launcherMenuItemsById[root.launcherMenuItemOrder[i]]
+      if (!entry || entry.parent !== active || altIds[entry.id]) continue
+      if (!OmarchyMenuModel.isVisible(root.launcherMenuItemsById,
+          root.launcherMenuItemOrder, root.launcherMenuWhen, entry)) continue
+      var displayed = root.launcherMenuAltHeld
+        ? OmarchyMenuModel.altVariant(root.launcherMenuItemsById,
+          root.launcherMenuWhen, root.launcherMenuDisabled, entry) || entry
+        : entry
+      var row = OmarchyMenuModel.displayRow(root.launcherMenuItemsById,
+        root.launcherMenuItemOrder, root.launcherMenuChecked,
+        root.launcherMenuDisabled, displayed, displayed.description, displayed.order, "")
+      out.push({
+        key: "menu-row:" + displayed.id,
+        kind: displayed.kind === "app" ? "menu-app" : "menu-row",
+        title: row.label,
+        subtitle: query || displayed.snapshotTitle ? row.detail : "",
+        glyph: row.icon || (row.childCount > 0 ? "󰍜" : "󰐊"),
+        iconFont: row.iconFont || "",
+        appIcon: row.appIcon || "",
+        childCount: row.childCount,
+        menuId: displayed.id,
+        menuEntry: displayed,
+        disabled: row.disabled
+      })
+    }
+    return out
+  }
+
+  function launcherMenuTitle() {
+    if (root.launcherMenuMode === "keybindings")
+      return strings.t("launcher.keybindingsTitle")
+    var entry = root.launcherMenuItemsById[root.launcherMenuActive]
+    return entry ? (entry.title || entry.label || "Go") : "Go"
+  }
+
+  function launcherMenuCanGoBack() {
+    return root.launcherMenuView && root.launcherMenuMode !== "keybindings"
+      && root.launcherMenuActive !== "root"
+  }
+
+  function enterLauncherMenu(id, pushHistory) {
+    var target = root.launcherMenuItemsById[id]
+    if (!target && id !== "root") id = "root"
+    target = root.launcherMenuItemsById[id]
+    if (target && target.kind === "link") id = target.target || "root"
+    if (pushHistory && id !== root.launcherMenuActive)
+      root.launcherMenuStack = root.launcherMenuStack.concat([root.launcherMenuActive])
+    root.launcherMenuView = true
+    root.launcherMenuActive = id || "root"
+    root.launcherQuery = ""
+    if (launcherInput) launcherInput.text = ""
+    root.launcherIndex = 0
+    var providerEntry = root.launcherMenuItemsById[root.launcherMenuActive]
+    if (providerEntry && providerEntry.provider && providerEntry.provider !== "apps") {
+      var loaded = ({})
+      for (var key in root.launcherMenuProvidersLoaded) loaded[key] = root.launcherMenuProvidersLoaded[key]
+      delete loaded[root.launcherMenuActive]
+      root.launcherMenuProvidersLoaded = loaded
+    }
+    root.loadLauncherMenuProvider(root.launcherMenuActive)
+    Qt.callLater(function() { if (root.launcherOpen && launcherInput) launcherInput.forceActiveFocus() })
+  }
+
+  function enterLauncherKeybindings() {
+    root.launcherMenuView = true
+    root.launcherMenuMode = "keybindings"
+    root.launcherMenuActive = "root"
+    root.launcherMenuStack = []
+    root.launcherQuery = ""
+    if (launcherInput) launcherInput.text = ""
+    root.launcherIndex = 0
+    if (!root.launcherKeybindingsLoaded && !launcherKeybindingsProc.running)
+      launcherKeybindingsProc.running = true
+    Qt.callLater(function() { if (root.launcherOpen && launcherInput) launcherInput.forceActiveFocus() })
+  }
+
+  function backLauncherMenu() {
+    if (root.launcherMenuStack.length > 0) {
+      var previous = root.launcherMenuStack[root.launcherMenuStack.length - 1]
+      root.launcherMenuStack = root.launcherMenuStack.slice(0, -1)
+      root.enterLauncherMenu(previous, false)
+      return true
+    }
+    var current = root.launcherMenuItemsById[root.launcherMenuActive]
+    if (current && current.parent && current.parent !== "root") {
+      root.enterLauncherMenu(current.parent, false)
+      return true
+    }
+    return false
+  }
+
+  function launcherMenuProviderSpec(name) {
+    if (name === "fonts") return {
+      script: "current=$(omarchy-font-current 2>/dev/null); omarchy-font-list 2>/dev/null | while read -r f; do [[ -z $f ]] && continue; printf '%s\\t%s\\t%s\\n' \"$f\" \"$f\" \"$current\"; done"
+    }
+    if (name === "power-profiles") return {
+      script: "current=$(powerprofilesctl get 2>/dev/null); omarchy-powerprofiles-list 2>/dev/null | while read -r p; do [[ -z $p ]] && continue; printf '%s\\t%s\\t%s\\n' \"$p\" \"$p\" \"$current\"; done"
+    }
+    if (name === "kernels") return {
+      script: "current=$(omarchy-kernel get 2>/dev/null); omarchy-kernel list 2>/dev/null | while read -r k; do [[ -z $k ]] && continue; printf '%s\\t%s\\t%s\\n' \"$k\" \"$k\" \"$current\"; done"
+    }
+    if (name === "snapshots") return {
+      script: "[[ $(omarchy-boot-backend) == systemd-boot ]] || exit 0; omarchy-snapshot list 2>/dev/null | while IFS=$'\\t' read -r n title; do [[ -z $n ]] && continue; printf '%s\\t%s\\t\\n' \"$title\" \"$n\"; done"
+    }
+    if (name === "languages") return {
+      script: "current=$(omarchy-language 2>/dev/null); omarchy-language list 2>/dev/null | while IFS=$'\\t' read -r name code english; do [[ -z $code ]] && continue; printf '%s\\t%s\\t%s\\t%s\\n' \"$name\" \"$code\" \"$current\" \"$english\"; done"
+    }
+    return null
+  }
+
+  function launcherMenuShellQuote(value) {
+    return "'" + String(value || "").replace(/'/g, "'\\''") + "'"
+  }
+
+  function launcherProviderAction(provider, value) {
+    var quoted = root.launcherMenuShellQuote(value)
+    if (provider === "fonts") return "omarchy-font-set " + quoted
+    if (provider === "power-profiles") return "omarchy-powerprofiles-set autodetect " + quoted
+    if (provider === "kernels") return "omarchy-kernel set " + quoted
+    if (provider === "snapshots") return "omarchy-launch-floating-terminal-with-presentation omarchy-snapshot boot " + quoted
+    if (provider === "languages") return "omarchy-language " + quoted
+    return ""
+  }
+
+  function launcherProviderIcon(provider) {
+    if (provider === "fonts") return ""
+    if (provider === "power-profiles") return "󰾆"
+    if (provider === "kernels") return ""
+    if (provider === "snapshots") return "󰁯"
+    if (provider === "languages") return "󰗊"
+    return ""
+  }
+
+  function launcherProviderLabel(provider, value) {
+    if (provider === "power-profiles") {
+      if (value === "power-saver") return strings.t("menu.powerProfilePowerSaver")
+      if (value === "balanced") return strings.t("menu.powerProfileBalanced")
+      if (value === "performance") return strings.t("menu.powerProfilePerformance")
+    }
+    return value
+  }
+
+  function loadLauncherMenuProvider(id) {
+    var entry = root.launcherMenuItemsById[id]
+    if (!entry || !entry.provider) return
+    if (entry.provider === "apps") {
+      var appLibrary = root.shell ? root.shell.appLibrary : null
+      if (!appLibrary || typeof appLibrary.sortedEntries !== "function") return
+      var appRows = []
+      var sorted = appLibrary.sortedEntries("")
+      for (var i = 0; i < sorted.length; i++) {
+        var desktop = sorted[i].entry
+        var appId = String(desktop && desktop.id || "")
+        if (!appId) continue
+        var subtext = appLibrary.entrySubtext(desktop)
+        var aliases = subtext ? [subtext] : []
+        try {
+          if (desktop.keywords && typeof desktop.keywords.join === "function")
+            aliases = aliases.concat(desktop.keywords)
+        } catch (e) { }
+        appRows.push({
+          id: "apps." + appId, parent: "apps", kind: "app",
+          icon: "", iconFont: "", appIcon: String(desktop.icon || ""),
+          appId: appId, label: appLibrary.entryName(desktop), title: "",
+          target: "", description: subtext, action: "", provider: "",
+          aliases: aliases, searchTerms: [], when: "", checked: "",
+          disabled: "", order: 0
+        })
+      }
+      var mergedApps = OmarchyMenuModel.mergeAppRows(root.launcherMenuItemsById,
+        root.launcherMenuItemOrder, appRows)
+      root.launcherMenuItemsById = mergedApps.items
+      root.launcherMenuItemOrder = mergedApps.itemOrder
+      root.markLauncherMenuProviderLoaded(id)
+      return
+    }
+    var spec = root.launcherMenuProviderSpec(entry.provider)
+    if (!spec) return
+    if (launcherMenuProviderProc.running) {
+      if (root.launcherMenuProviderQueue.indexOf(id) < 0)
+        root.launcherMenuProviderQueue = root.launcherMenuProviderQueue.concat([id])
+      return
+    }
+    root.markLauncherMenuProviderLoaded(id)
+    launcherMenuProviderProc.menuId = id
+    launcherMenuProviderProc.provider = entry.provider
+    launcherMenuProviderProc.command = ["bash", "-lc", spec.script]
+    launcherMenuProviderProc.collected = ""
+    launcherMenuProviderProc.running = true
+  }
+
+  function markLauncherMenuProviderLoaded(id) {
+    var next = ({})
+    for (var key in root.launcherMenuProvidersLoaded) next[key] = root.launcherMenuProvidersLoaded[key]
+    next[id] = true
+    root.launcherMenuProvidersLoaded = next
+  }
+
+  function mergeLauncherMenuProviderRows(raw, id, provider) {
+    var lines = String(raw || "").split("\n")
+    var rows = []
+    var used = ({})
+    for (var i = 0; i < lines.length; i++) {
+      var parts = lines[i].trim().split("\t")
+      var rawLabel = parts[0] || ""
+      if (!rawLabel) continue
+      var value = parts[1] || rawLabel
+      var current = parts[2] || ""
+      var labelParts = provider === "snapshots"
+        ? OmarchyMenuModel.snapshotTitleParts(rawLabel) : [rawLabel, ""]
+      var label = root.launcherProviderLabel(provider, labelParts[0])
+      if (!label) continue
+      var rowId = id + "." + OmarchyMenuModel.slugify(value)
+      while (used[rowId] || root.launcherMenuItemsById[rowId]) rowId += "-"
+      used[rowId] = true
+      rows.push({
+        id: rowId, parent: id, kind: "action",
+        icon: value === current ? "✓" : root.launcherProviderIcon(provider),
+        iconFont: "", label: label, title: "", target: "",
+        description: labelParts[1], snapshotTitle: provider === "snapshots" ? rawLabel : "",
+        action: root.launcherProviderAction(provider, value), provider: "",
+        aliases: [], searchTerms: (parts[3] ? [parts[3]] : [])
+          .concat(label !== rawLabel ? [rawLabel] : []),
+        when: "", checked: "", disabled: "", order: root.launcherMenuItemOrder.length
+      })
+    }
+    var merged = OmarchyMenuModel.swapProviderRows(root.launcherMenuItemsById,
+      root.launcherMenuItemOrder, id, rows)
+    root.launcherMenuItemsById = merged.items
+    root.launcherMenuItemOrder = merged.itemOrder
+    root.evaluateLauncherMenuGuards()
+  }
+
+  function loadLauncherMenuProvidersForSearch(query) {
+    if (!String(query || "").trim() || !root.launcherMenuGuardsReady) return
+    for (var i = 0; i < root.launcherMenuItemOrder.length; i++) {
+      var entry = root.launcherMenuItemsById[root.launcherMenuItemOrder[i]]
+      if (!entry || !entry.provider || root.launcherMenuProvidersLoaded[entry.id]) continue
+      if (OmarchyMenuModel.isVisible(root.launcherMenuItemsById,
+          root.launcherMenuItemOrder, root.launcherMenuWhen, entry))
+        root.loadLauncherMenuProvider(entry.id)
+    }
+  }
+
+  function activateLauncherMenuEntry(entry) {
+    if (!entry || !root.launcherMenuGuardsReady) return
+    if (entry.when && root.launcherMenuWhen[entry.id] === false) return
+    if (OmarchyMenuModel.isDisabled(root.launcherMenuDisabled, entry)) return
+    if (entry.kind === "menu" || entry.kind === "link") {
+      root.enterLauncherMenu(entry.target || entry.id, true)
+      return
+    }
+    if (entry.kind === "app") {
+      var appLibrary = root.shell ? root.shell.appLibrary : null
+      root.closeLauncher()
+      if (appLibrary && typeof appLibrary.launch === "function")
+        appLibrary.launch(entry.appId, entry.label)
+      return
+    }
+    root.runLauncherMenuAction(entry.id, entry.action)
+  }
+
+  function runLauncherMenuAction(id, action) {
+    var command = String(action || "")
+    if (!command) return
+    root.closeLauncher()
+    var summon = OmarchyMenuModel.summonAction(command)
+    if (summon) {
+      if (summon.id === "omarchy.menu") {
+        var payload = ({})
+        try { payload = JSON.parse(summon.payload || "{}") } catch (e) { payload = ({}) }
+        root.openLauncher("")
+        if (payload.mode === "keybindings") root.enterLauncherKeybindings()
+        else root.enterLauncherMenu(payload.initialMenu || payload.menu || "root", false)
+        return
+      }
+      if (root.shell && root.shell.summon(summon.id, summon.payload)) return
+    }
+    Quickshell.execDetached(["bash", "-lc", command])
+  }
+
+  function evaluateLauncherMenuGuards() {
+    if (!root.launcherMenuLoaded) return
+    if (launcherMenuGuardProc.running) {
+      root.launcherMenuGuardsPending = true
+      return
+    }
+    root.launcherMenuGuardsPending = false
+    var script = OmarchyMenuModel.guardScript(root.launcherMenuItemsById)
+    if (!script) {
+      root.launcherMenuWhen = ({})
+      root.launcherMenuChecked = ({})
+      root.launcherMenuDisabled = ({})
+      root.launcherMenuGuardsReady = true
+      return
+    }
+    root.launcherMenuGuardsReady = false
+    launcherMenuGuardProc.collected = ""
+    launcherMenuGuardProc.command = ["bash", "-lc", script]
+    launcherMenuGuardProc.running = true
+  }
+
+  function openLauncher(query) {
+    var q = typeof query === "string" ? query : ""
+    if (root.settingsMenuOpen) root.closeSettingsMenu()
+    if (root.trayMenuOpen) root.closeTrayMenu()
+    root.endTakeover()
+    root.peek = false
+    peekTimer.stop()
+    leaveTimer.stop()
+    root.tipItem = null
+    root.tipText = ""
+    tipTimer.stop()
+    root.launcherOpen = true
+    root.launcherQuery = q
+    // Keep the regular app/file launcher as the default; Omarchy's full
+    // menu opens from its dedicated result inside this same surface.
+    root.launcherMenuView = false
+    root.launcherMenuMode = "menu"
+    root.launcherMenuActive = "root"
+    root.launcherMenuStack = []
+    if (launcherInput) launcherInput.text = q
+    root.launcherIndex = 0
+    root.launcherFileResults = []
+    root.launcherSearching = false
+    if (!root.launcherMenuLanguageLoaded && !launcherMenuLanguageProc.running)
+      launcherMenuLanguageProc.running = true
+    if (root.launcherMenuLoaded) root.evaluateLauncherMenuGuards()
+    root.stopLauncherFileSearch()
+    launcherFileDebounce.stop()
+    if (!root.launcherMenuView && q.trim().length >= 2) launcherFileDebounce.restart()
+    Qt.callLater(function() {
+      if (!root.launcherOpen || !launcherInput) return
+      if (launcherInput.text !== root.launcherQuery) launcherInput.text = root.launcherQuery
+      launcherInput.forceActiveFocus()
+      launcherInput.cursorPosition = launcherInput.length
+    })
+  }
+
+  function closeLauncher() {
+    if (!root.launcherOpen) return
+    root.launcherOpen = false
+    root.launcherQuery = ""
+    root.launcherMenuView = false
+    root.launcherMenuMode = "menu"
+    root.launcherMenuActive = "root"
+    root.launcherMenuStack = []
+    root.launcherMenuAltHeld = false
+    if (launcherInput) launcherInput.text = ""
+    root.launcherIndex = 0
+    root.launcherFileResults = []
+    root.launcherSearching = false
+    launcherFileDebounce.stop()
+    root.stopLauncherFileSearch()
+  }
+
+  function toggleLauncher() {
+    if (root.launcherOpen) root.closeLauncher()
+    else root.openLauncher("")
+  }
+
+  function setLauncherQuery(value) {
+    var q = String(value || "")
+    if (root.launcherQuery === q) return
+    root.launcherQuery = q
+    // TextInput owns its text while the user types, so mirror programmatic
+    // changes (the clear button) back into it explicitly.
+    if (launcherInput && launcherInput.text !== q) launcherInput.text = q
+    root.launcherIndex = 0
+    root.launcherFileResults = []
+    root.launcherSearching = false
+    root.stopLauncherFileSearch()
+    launcherFileDebounce.stop()
+    if (root.launcherOpen && !root.launcherMenuView && q.trim().length >= 2)
+      launcherFileDebounce.restart()
+    if (root.launcherOpen && root.launcherMenuGuardsReady)
+      root.loadLauncherMenuProvidersForSearch(q)
+  }
+
+  function moveLauncher(delta) {
+    var count = root.launcherResults.length
+    if (count === 0) return
+    var step = delta < 0 ? -1 : 1
+    var remaining = Math.abs(delta)
+    var next = root.launcherIndex
+    while (remaining > 0) {
+      var attempts = 0
+      do {
+        next = (next + step + count) % count
+        attempts++
+      } while (attempts < count && root.launcherResults[next].disabled)
+      if (!root.launcherResults[next].disabled) remaining--
+      else break
+    }
+    root.launcherIndex = next
+    if (launcherList) launcherList.positionViewAtIndex(next, ListView.Contain)
+  }
+
+  function activateLauncher() {
+    if (root.launcherIndex < 0 || root.launcherIndex >= root.launcherResults.length) return
+    root.activateLauncherResult(root.launcherResults[root.launcherIndex])
+  }
+
+  function activateLauncherResult(result) {
+    if (!result) return
+    if (result.kind === "app") {
+      root.closeLauncher()
+      root.launchDesktopEntry(result.entry)
+      return
+    }
+    if (result.kind === "file" || result.kind === "folder") {
+      var path = String(result.path || "")
+      root.closeLauncher()
+      if (path !== "") Quickshell.execDetached(["xdg-open", path])
+      return
+    }
+    if (result.kind === "command") {
+      var argv = LauncherModel.commandArgv(result.command)
+      root.closeLauncher()
+      if (argv.length > 0) Quickshell.execDetached(argv)
+      return
+    }
+    if (result.kind === "menu-root") {
+      root.enterLauncherMenu("root", false)
+      return
+    }
+    if (result.kind === "menu-keybinding") {
+      var binding = result.keybinding
+      root.closeLauncher()
+      if (binding && binding.dispatcher)
+        Quickshell.execDetached(["omarchy-menu-keybindings", "--dispatch",
+          binding.dispatcher, binding.arg])
+      return
+    }
+    if (result.kind === "menu-entry" || result.kind === "menu-row" || result.kind === "menu-app") {
+      root.activateLauncherMenuEntry(result.menuEntry || root.launcherMenuItemsById[result.menuId])
+      return
+    }
+    if (result.kind === "menu-back") {
+      root.backLauncherMenu()
+      return
+    }
+    if (result.kind === "menu-info") return
+    var url = String(result.url || "")
+    root.closeLauncher()
+    if (url !== "") Quickshell.execDetached(["omarchy", "launch", "browser", url])
+  }
+
+  function launchDesktopEntry(entry) {
+    if (!entry) return
+    var id = String(entry.id || "")
+    if (id === "") return
+    var appLibrary = root.shell ? root.shell.appLibrary : null
+    if (appLibrary && typeof appLibrary.launch === "function") {
+      appLibrary.launch(id, String(entry.name || id))
+      return
+    }
+    var command = []
+    try {
+      command = (entry.command || []).filter(function(word) { return !/^%[a-zA-Z]$/.test(String(word)) })
+    } catch (e) { command = [] }
+    if (entry.runInTerminal && command.length > 0) {
+      Quickshell.execDetached(["omarchy-launch-tui"].concat(command))
+      return
+    }
+    // The model's id omits the .desktop suffix; gtk-launch needs it back.
+    Quickshell.execDetached(["uwsm-app", "--", "gtk-launch", "--", id + ".desktop"])
+  }
+
+  // A killed search still delivers its (empty) output, so every search owns a
+  // fresh Process carrying the serial it was started for. Late output from an
+  // older search then fails the serial check instead of clearing newer hits.
+  function stopLauncherFileSearch() {
+    root.launcherSearchSerial++
+    if (launcherSearchProc) {
+      launcherSearchProc.destroy()
+      launcherSearchProc = null
+    }
+  }
+
+  function startLauncherFileSearch() {
+    if (!root.launcherOpen) return
+    var query = root.launcherQuery.trim()
+    root.stopLauncherFileSearch()
+    if (query.length < 2) {
+      root.launcherFileResults = []
+      root.launcherSearching = false
+      return
+    }
+    var serial = root.launcherSearchSerial
+    var proc = launcherSearchComponent.createObject(root, {
+      serial: serial,
+      command: [root.searchScript, query]
+    })
+    if (!proc) {
+      root.launcherSearching = false
+      return
+    }
+    launcherSearchProc = proc
+    proc.running = true
+    root.launcherSearching = true
+  }
+
+  function acceptLauncherFiles(raw, serial) {
+    if (serial !== root.launcherSearchSerial || !root.launcherOpen) return
+    root.launcherFileResults = LauncherModel.parseFileRows(raw, root.homeDir)
+    root.launcherSearching = false
+    if (root.launcherIndex >= root.launcherResults.length)
+      root.launcherIndex = Math.max(0, root.launcherResults.length - 1)
+  }
+
+  function acceptLauncherMenu(raw, extension) {
+    var previous = extension ? root.launcherMenuExtensionItems : root.launcherMenuBaseItems
+    var parsed = OmarchyMenuModel.keepMenuRows(previous, raw, !extension)
+    if (extension) root.launcherMenuExtensionItems = parsed
+    else root.launcherMenuBaseItems = parsed
+    if (extension) root.launcherMenuExtensionLoaded = true
+    else root.launcherMenuBaseLoaded = true
+    root.rebuildLauncherMenuModel()
+  }
+
+  function rebuildLauncherMenuModel() {
+    var translated = OmarchyMenuModel.applyTranslations(
+      root.launcherMenuBaseItems, root.launcherMenuCatalog)
+    var rootCatalog = root.launcherMenuCatalog.root || ({})
+    var merged = OmarchyMenuModel.mergeMenuSources(translated,
+      root.launcherMenuExtensionItems, rootCatalog.label || "Go")
+    root.launcherMenuItemsById = merged.items
+    root.launcherMenuItemOrder = merged.itemOrder
+    root.launcherMenuLoaded = root.launcherMenuBaseLoaded
+      && root.launcherMenuExtensionLoaded && root.launcherMenuCatalogLoaded
+    if (root.launcherMenuLoaded) root.evaluateLauncherMenuGuards()
+  }
+
+  function acceptLauncherMenuLanguage(raw) {
+    root.launcherMenuLanguage = String(raw || "").trim() || "en"
+    if (!/^[a-z]{2,3}(-[A-Za-z]{2})?$/.test(root.launcherMenuLanguage))
+      root.launcherMenuLanguage = "en"
+    root.launcherMenuLanguageLoaded = true
+    launcherMenuCatalogProc.command = ["bash", "-lc",
+      "if [ -r \"$1\" ]; then cat -- \"$1\"; fi",
+      "island-menu-catalog",
+      (Quickshell.env("OMARCHY_PATH") || "/usr/share/omarchy")
+        + "/default/i18n/" + root.launcherMenuLanguage + "/menu.json"]
+    launcherMenuCatalogProc.running = true
+  }
+
+  function acceptLauncherMenuCatalog(raw) {
+    try {
+      root.launcherMenuCatalog = JSON.parse(String(raw || "")) || ({})
+    } catch (e) {
+      root.launcherMenuCatalog = ({})
+    }
+    root.launcherMenuCatalogLoaded = true
+    root.rebuildLauncherMenuModel()
+  }
+
+  Component {
+    id: launcherSearchComponent
+    Process {
+      id: searchProc
+      property int serial: 0
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: root.acceptLauncherFiles(text, searchProc.serial)
+      }
+      onExited: function(code) {
+        if (searchProc.serial === root.launcherSearchSerial)
+          root.launcherSearching = false
+      }
+    }
+  }
+  Timer { id: launcherFileDebounce; interval: 220; onTriggered: root.startLauncherFileSearch() }
+  Process {
+    id: launcherCommandsProc
+    command: ["omarchy", "commands", "--json"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var parsed = null
+        try { parsed = JSON.parse(text) } catch (e) { parsed = null }
+        root.launcherCommands = parsed && parsed.ok && Array.isArray(parsed.commands) ? parsed.commands : []
+        root.launcherCommandsLoaded = true
+      }
+    }
+    onExited: function(code) {
+      if (code !== 0) root.launcherCommandsLoaded = true
+    }
+  }
+  FileView {
+    id: launcherMenuFile
+    path: (Quickshell.env("OMARCHY_PATH") || "/usr/share/omarchy")
+      + "/default/omarchy/omarchy-menu.jsonc"
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.acceptLauncherMenu(text(), false)
+    onLoadFailed: {
+      if (!root.launcherMenuBaseLoaded) root.acceptLauncherMenu("", false)
+    }
+  }
+  FileView {
+    id: launcherMenuExtensionFile
+    path: root.homeDir + "/.config/omarchy/extensions/omarchy-menu.jsonc"
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.acceptLauncherMenu(text(), true)
+    onLoadFailed: {
+      if (!root.launcherMenuExtensionLoaded) root.acceptLauncherMenu("", true)
+    }
+  }
+  Process {
+    id: launcherMenuLanguageProc
+    readonly property string languagePath: Quickshell.env("OMARCHY_LANGUAGE_FILE")
+      || ((Quickshell.env("XDG_CONFIG_HOME") || (root.homeDir + "/.config")) + "/omarchy/language")
+    command: ["bash", "-lc", "if [ -r \"$1\" ]; then cat -- \"$1\"; fi",
+      "island-menu-language", languagePath]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.acceptLauncherMenuLanguage(text)
+    }
+  }
+  Process {
+    id: launcherMenuCatalogProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.acceptLauncherMenuCatalog(text)
+    }
+  }
+  Process {
+    id: launcherKeybindingsProc
+    command: ["omarchy-menu-keybindings", "--records"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var parsed = OmarchyMenuModel.parseKeybindingsRecords(text)
+        root.launcherKeybindings = parsed.entries
+        root.launcherKeybindingsLoaded = true
+      }
+    }
+    onExited: function(code) {
+      if (code !== 0) root.launcherKeybindingsLoaded = true
+    }
+  }
+  Process {
+    id: launcherMenuGuardProc
+    property string collected: ""
+    stdout: SplitParser {
+      onRead: function(data) { launcherMenuGuardProc.collected += data + "\n" }
+    }
+    onExited: function(exitCode, exitStatus) {
+      if (exitCode !== 0 || exitStatus !== 0) {
+        if (root.launcherMenuGuardsPending) Qt.callLater(function() { root.evaluateLauncherMenuGuards() })
+        else root.launcherMenuGuardsReady = true
+        return
+      }
+      var nextWhen = ({})
+      var nextChecked = ({})
+      var nextDisabled = ({})
+      var lines = launcherMenuGuardProc.collected.split("\n")
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].trim()
+        if (!line) continue
+        var colon = line.lastIndexOf(":")
+        if (colon < 0) continue
+        var value = line.substring(colon + 1) === "1"
+        var rest = line.substring(0, colon)
+        var tagAt = rest.lastIndexOf(":")
+        if (tagAt < 0) continue
+        var id = rest.substring(0, tagAt)
+        var tag = rest.substring(tagAt + 1)
+        if (tag === "w") nextWhen[id] = value
+        else if (tag === "c") nextChecked[id] = value
+        else if (tag === "d") nextDisabled[id] = value
+      }
+      root.launcherMenuWhen = nextWhen
+      root.launcherMenuChecked = nextChecked
+      root.launcherMenuDisabled = nextDisabled
+      root.launcherMenuGuardsReady = true
+      if (root.launcherQuery.trim()) root.loadLauncherMenuProvidersForSearch(root.launcherQuery)
+      if (root.launcherMenuGuardsPending) Qt.callLater(function() { root.evaluateLauncherMenuGuards() })
+    }
+  }
+  Process {
+    id: launcherMenuProviderProc
+    property string collected: ""
+    property string menuId: ""
+    property string provider: ""
+    stdout: SplitParser {
+      onRead: function(data) { launcherMenuProviderProc.collected += data + "\n" }
+    }
+    onExited: {
+      root.mergeLauncherMenuProviderRows(launcherMenuProviderProc.collected,
+        launcherMenuProviderProc.menuId, launcherMenuProviderProc.provider)
+      if (root.launcherMenuProviderQueue.length > 0) {
+        var queue = root.launcherMenuProviderQueue.slice()
+        var nextId = queue.shift()
+        root.launcherMenuProviderQueue = queue
+        Qt.callLater(function() { root.loadLauncherMenuProvider(nextId) })
+      }
+    }
+  }
+  Connections {
+    target: root.shell ? root.shell.appLibrary : null
+    function onAppsChanged() {
+      if (root.launcherMenuProvidersLoaded.apps)
+        root.loadLauncherMenuProvider("apps")
+    }
   }
 
   // ---- Panel controls: chevrons that open the bar's own panels. A chevron is
@@ -954,22 +1920,25 @@ Item {
     if (menuSwitching) {
       pendingLyricsPage = false
       pendingSettingsFocus = section
+      if (launcherOpen) closeLauncher()
       settingsMenuSwitchTimer.restart()
       return
     }
-    if (settingsMenuOpen && settingsFocus === section) {
+    if (settingsMenuOpen && settingsFocus === section && !launcherOpen) {
       settingsMenuOpen = false
       settingsContextOpen = false
       if (wifiPromptOpen) closeWifiPrompt()
       return
     }
-    if (settingsMenuOpen || (expanded && page === lyricsPage)) {
+    if (launcherOpen || settingsMenuOpen || (expanded && page === lyricsPage)) {
       pendingLyricsPage = false
       pendingSettingsFocus = section
       settingsContextOpen = false
       if (wifiPromptOpen) closeWifiPrompt()
       menuSwitching = true
       leaveTimer.stop()
+      peekTimer.stop()
+      if (launcherOpen) closeLauncher()
       settingsMenuOpen = false
       hovered = false
       peek = false
@@ -1739,6 +2708,8 @@ Item {
   }
 
   readonly property real targetW: {
+    if (menuSwitching) return compactW
+    if (launcherOpen) return launcherWidth
     if (trayMenuOpen) return maxCardW
     if (takeover === "notif") return notificationActions.length > 1 ? 460
       : (notificationActions.length > 0 ? 420 : 380)
@@ -1750,6 +2721,8 @@ Item {
     return compactW
   }
   readonly property real targetH: {
+    if (menuSwitching) return compactH
+    if (launcherOpen) return launcherHeight
     if (trayMenuOpen) {
       var rows = trayMenuRows()
       var content = 0
@@ -1955,13 +2928,13 @@ Item {
     screen: Quickshell.screens.length > 0 ? Quickshell.screens[0] : null
     anchors { top: true }
     margins.top: 0
-    implicitWidth: 560
-    implicitHeight: 300
+    implicitWidth: 720
+    implicitHeight: 520
     color: "transparent"
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.layer: WlrLayer.Top
     WlrLayershell.namespace: "maestro-island"
-    WlrLayershell.keyboardFocus: (root.settingsMenuOpen || root.trayMenuOpen || root.wifiPromptOpen) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: (root.settingsMenuOpen || root.trayMenuOpen || root.wifiPromptOpen || root.launcherOpen) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     mask: Region { item: hitZone }
 
     // Escape returns from a menu to the card, or folds the card.
@@ -1983,11 +2956,13 @@ Item {
       id: hitZone
       // Not hovered: the pill plus the sliver above it. Hovered: one fixed
       // rectangle the tallest card fits in, so the cursor cannot outrun it.
-      readonly property bool wide: root.hovered || root.settingsMenuOpen || root.trayMenuOpen || root.forcedOpen
-      x: wide ? (parent.width - root.maxCardW) / 2 - root.hoverMargin : pill.x
+      readonly property bool wide: root.hovered || root.settingsMenuOpen || root.trayMenuOpen || root.forcedOpen || root.launcherOpen
+      readonly property real spanW: root.launcherOpen ? root.launcherWidth : root.maxCardW
+      readonly property real spanH: root.launcherOpen ? root.launcherHeight : root.maxCardH
+      x: wide ? (parent.width - spanW) / 2 - root.hoverMargin : pill.x
       y: 0
-      width: wide ? root.maxCardW + 2 * root.hoverMargin : pill.width
-      height: wide ? root.topGap + root.maxCardH + root.hoverMargin : pill.y + pill.height
+      width: wide ? spanW + 2 * root.hoverMargin : pill.width
+      height: wide ? root.topGap + spanH + root.hoverMargin : pill.y + pill.height
 
       HoverHandler {
         id: islandHover
@@ -2026,7 +3001,7 @@ Item {
       id: pill
       anchors.horizontalCenter: parent.horizontalCenter
       y: root.tucked ? root.tuckedPeek - root.compactH : root.topGap
-      color: root.bodyColor
+      color: root.surfaceColor
       clip: true
       width: root.targetW
       height: root.targetH
@@ -2046,7 +3021,7 @@ Item {
         orientation: Qt.Horizontal
         onWheel: function(event) {
           gestureEnd.restart()
-          if (pill.swiped || root.takeover !== "" || root.settingsMenuOpen || root.trayMenuOpen) return
+          if (pill.swiped || root.takeover !== "" || root.settingsMenuOpen || root.trayMenuOpen || root.launcherOpen) return
           pill.hAcc += event.angleDelta.x
           if (Math.abs(pill.hAcc) >= 60) {
             root.page = pill.hAcc < 0 ? (root.page + 1) % root.pageCount
@@ -2062,7 +3037,7 @@ Item {
         onWheel: function(event) {
           var dy = event.angleDelta.y
           gestureEnd.restart()
-          if ((event.modifiers & Qt.ShiftModifier) && dy !== 0 && !pill.swiped && !root.settingsMenuOpen && !root.trayMenuOpen) {
+          if ((event.modifiers & Qt.ShiftModifier) && dy !== 0 && !pill.swiped && !root.settingsMenuOpen && !root.trayMenuOpen && !root.launcherOpen) {
             pill.hAcc += dy
             if (Math.abs(pill.hAcc) >= 60) {
               root.page = pill.hAcc < 0 ? (root.page + 1) % root.pageCount
@@ -2074,7 +3049,7 @@ Item {
           }
           pill.vAcc += dy
           while (Math.abs(pill.vAcc) >= 120) {
-            if (root.settingsMenuOpen || root.trayMenuOpen) { pill.vAcc = 0; return }
+            if (root.settingsMenuOpen || root.trayMenuOpen || root.launcherOpen) { pill.vAcc = 0; return }
             root.scrollVolume(pill.vAcc)
             pill.vAcc -= pill.vAcc > 0 ? 120 : -120
           }
@@ -2086,7 +3061,7 @@ Item {
         xAxis.enabled: true
         yAxis.enabled: false
         onTranslationChanged: {
-          if (!active || pill.dragged || !root.expanded || root.takeover !== "" || root.settingsMenuOpen || root.trayMenuOpen
+          if (!active || pill.dragged || !root.expanded || root.takeover !== "" || root.settingsMenuOpen || root.trayMenuOpen || root.launcherOpen
               || Math.abs(translation.x) < 40) return
           root.page = translation.x < 0 ? (root.page + 1) % root.pageCount
             : (root.page + root.pageCount - 1) % root.pageCount
@@ -2114,7 +3089,7 @@ Item {
         id: view
         anchors.fill: parent
         readonly property bool idle: root.takeover === "" && !root.expanded
-        readonly property bool cardsHidden: root.settingsMenuOpen || root.trayMenuOpen
+        readonly property bool cardsHidden: root.settingsMenuOpen || root.trayMenuOpen || root.launcherOpen
         readonly property bool card0: root.takeover === "" && root.expanded && !cardsHidden && root.page === 0
         readonly property bool card1: root.takeover === "" && root.expanded && !cardsHidden && root.page === 1
         readonly property bool card2: root.takeover === "" && root.expanded && !cardsHidden && root.page === 2
@@ -3487,7 +4462,7 @@ Item {
         Row {
           anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 7 }
           spacing: 6
-          opacity: root.takeover === "" && root.expanded && !root.settingsMenuOpen && !root.trayMenuOpen ? 1 : 0
+          opacity: root.takeover === "" && root.expanded && !root.settingsMenuOpen && !root.trayMenuOpen && !root.launcherOpen ? 1 : 0
           visible: opacity > 0
           Behavior on opacity { NumberAnimation { duration: Style.duration(160) } }
           Repeater {
@@ -3517,7 +4492,7 @@ Item {
           width: 110; height: 24
           spacing: 4
           z: 10
-          visible: root.takeover === "" && root.expanded && !root.settingsMenuOpen && !root.trayMenuOpen && root.page === 0
+          visible: root.takeover === "" && root.expanded && !root.settingsMenuOpen && !root.trayMenuOpen && !root.launcherOpen && root.page === 0
           Rectangle {
             width: 54; height: 24; radius: 12; color: root.chip
             Row {
@@ -3556,6 +4531,296 @@ Item {
             ink: root.btAdapter && root.btAdapter.enabled ? root.fg : root.dim
             tip: "Bluetooth settings"
             onHit: root.toggleSettingsMenu("bluetooth")
+          }
+        }
+
+        // ================= Launcher: the pill becomes a search field =================
+        Item {
+          id: launcherView
+          anchors.fill: parent
+          z: 25
+          opacity: root.launcherOpen ? 1 : 0
+          visible: opacity > 0.01
+          Behavior on opacity { NumberAnimation { duration: Style.duration(130); easing.type: Easing.OutCubic } }
+
+          Item {
+            id: launcherHeader
+            x: 0; y: 0; width: parent.width; height: 58
+
+            IconBtn {
+              id: launcherMenuBack
+              anchors { left: parent.left; leftMargin: 14; verticalCenter: parent.verticalCenter }
+              visible: root.launcherMenuCanGoBack()
+              box: 30
+              glyph: "󰁍"
+              ink: root.dim
+              tip: strings.t("launcher.menuBack")
+              onHit: {
+                root.backLauncherMenu()
+                if (launcherInput) launcherInput.forceActiveFocus()
+              }
+            }
+
+            G {
+              id: launcherSearchGlyph
+              anchors {
+                left: parent.left
+                leftMargin: 18
+                verticalCenter: parent.verticalCenter
+              }
+              visible: !launcherMenuBack.visible
+              text: root.launcherMenuView ? "󰍜" : "󰍉"
+              color: root.launcherSearching ? root.accent : root.fg
+              font.pixelSize: 20
+            }
+
+            Row {
+              id: launcherActions
+              anchors { right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter }
+              spacing: 4
+
+              IconBtn {
+                visible: root.launcherQuery !== ""
+                box: 26
+                glyph: "󰅖"
+                ink: root.dim
+                tip: strings.t("launcher.clear")
+                onHit: {
+                  root.setLauncherQuery("")
+                  if (launcherInput) launcherInput.forceActiveFocus()
+                }
+              }
+              Rectangle {
+                width: 36; height: 20; radius: 10
+                color: launcherEsc.containsMouse ? root.chip : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+                T {
+                  anchors.centerIn: parent
+                  text: "esc"
+                  font.pixelSize: 9
+                  color: root.dim
+                }
+                MouseArea {
+                  id: launcherEsc
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.closeLauncher()
+                }
+              }
+            }
+
+            TextInput {
+              id: launcherInput
+              anchors {
+                left: launcherMenuBack.visible ? launcherMenuBack.right : launcherSearchGlyph.right
+                leftMargin: launcherMenuBack.visible ? 8 : 13
+                right: launcherActions.left; rightMargin: 8
+                verticalCenter: parent.verticalCenter
+              }
+              height: 34
+              verticalAlignment: TextInput.AlignVCenter
+              color: root.fg
+              selectionColor: root.accent
+              selectedTextColor: "#000000"
+              font.family: Style.font.family
+              font.pixelSize: 17
+              selectByMouse: true
+              clip: true
+              focus: root.launcherOpen
+              onTextChanged: if (root.launcherQuery !== text) root.setLauncherQuery(text)
+              Keys.onPressed: function(event) {
+                if (event.key === Qt.Key_Escape) {
+                  if (root.launcherQuery !== "") root.setLauncherQuery("")
+                  else root.closeLauncher()
+                  event.accepted = true
+                }
+                else if (event.key === Qt.Key_Down) { root.moveLauncher(1); event.accepted = true }
+                else if (event.key === Qt.Key_Up) { root.moveLauncher(-1); event.accepted = true }
+                else if (event.key === Qt.Key_PageDown) { root.moveLauncher(6); event.accepted = true }
+                else if (event.key === Qt.Key_PageUp) { root.moveLauncher(-6); event.accepted = true }
+                else if ((event.key === Qt.Key_Backspace || event.key === Qt.Key_Left)
+                         && root.launcherQuery === "") {
+                  root.backLauncherMenu()
+                  event.accepted = true
+                }
+                else if (event.key === Qt.Key_Tab) {
+                  root.moveLauncher((event.modifiers & Qt.ShiftModifier) ? -1 : 1)
+                  event.accepted = true
+                } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                  root.activateLauncher()
+                  event.accepted = true
+                }
+                if (event.key === Qt.Key_Alt) root.launcherMenuAltHeld = true
+              }
+              Keys.onReleased: function(event) {
+                if (event.key === Qt.Key_Alt) root.launcherMenuAltHeld = false
+              }
+            }
+
+            T {
+              anchors.fill: launcherInput
+              verticalAlignment: Text.AlignVCenter
+              visible: !launcherInput.text && !launcherInput.preeditText
+              text: root.launcherMenuView
+                ? root.launcherMenuTitle() + "…"
+                : strings.t("launcher.placeholder")
+              color: root.dim
+              font.pixelSize: 17
+              elide: Text.ElideRight
+            }
+          }
+
+          Rectangle {
+            x: 16; y: 58; width: parent.width - 32; height: 1
+            color: root.chip
+          }
+
+          ListView {
+            id: launcherList
+            x: 8; y: 62; width: parent.width - 16
+            height: Math.max(0, parent.height - 62 - 30)
+            model: root.launcherResults
+            spacing: 2
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            currentIndex: root.launcherIndex
+
+            delegate: Rectangle {
+              id: launcherRow
+              required property var modelData
+              required property int index
+              width: launcherList.width
+              height: 42
+              radius: 8
+              opacity: launcherRow.modelData.disabled ? 0.46 : 1
+              color: index === root.launcherIndex ? root.chip
+                : (rowMouse.containsMouse ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06) : "transparent")
+
+              Rectangle {
+                anchors { left: parent.left; leftMargin: 8; verticalCenter: parent.verticalCenter }
+                width: 26; height: 26; radius: 7
+                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.08)
+
+                Image {
+                  id: rowAppIcon
+                  anchors.centerIn: parent
+                  width: 18; height: 18
+                  sourceSize: Qt.size(36, 36)
+                  fillMode: Image.PreserveAspectFit
+                  asynchronous: true
+                  visible: String(source || "").length > 0 && status !== Image.Error
+                  source: {
+                    var row = launcherRow.modelData
+                    var iconName = row.appIcon || (row.kind === "app" ? row.icon : "")
+                    if (!iconName) return ""
+                    var appLibrary = root.shell ? root.shell.appLibrary : null
+                    if (appLibrary && typeof appLibrary.iconSource === "function")
+                      return appLibrary.iconSource(iconName)
+                    return Quickshell.iconPath(iconName, true)
+                  }
+                }
+                Text {
+                  anchors.centerIn: parent
+                  visible: String(rowAppIcon.source || "").length === 0
+                    || rowAppIcon.status === Image.Error
+                  width: 36
+                  height: parent.height
+                  horizontalAlignment: Text.AlignHCenter
+                  verticalAlignment: Text.AlignVCenter
+                  textFormat: Text.PlainText
+                  text: launcherRow.modelData.kind === "app" ? "󰀻"
+                    : (launcherRow.modelData.glyph || "󰈔")
+                  color: root.fg
+                  // The selected menu font may not contain Nerd Font glyphs
+                  // (for example OpenMono); per-entry iconFont can override.
+                  font.family: launcherRow.modelData.iconFont || "JetBrainsMono Nerd Font"
+                  font.pixelSize: 18
+                }
+              }
+
+              Column {
+                anchors {
+                  left: parent.left; leftMargin: 44
+                  right: root.launcherMenuView ? launcherChevron.left : launcherKind.left
+                  rightMargin: 8
+                  verticalCenter: parent.verticalCenter
+                }
+                spacing: 1
+                T {
+                  width: parent.width
+                  text: launcherRow.modelData.title || ""
+                  elide: Text.ElideRight
+                  color: root.fg; font.pixelSize: 13; font.bold: true
+                }
+                T {
+                  width: parent.width
+                  text: launcherRow.modelData.subtitle || ""
+                  elide: Text.ElideRight
+                  font.pixelSize: 10
+                }
+              }
+
+              T {
+                id: launcherKind
+                anchors { right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter }
+                visible: !root.launcherMenuView
+                text: launcherRow.modelData.kind === "app" ? strings.t("launcher.application")
+                  : launcherRow.modelData.kind === "command" ? strings.t("launcher.omarchy")
+                  : (launcherRow.modelData.kind === "menu-entry" || launcherRow.modelData.kind === "menu-row"
+                    || launcherRow.modelData.kind === "menu-app" || launcherRow.modelData.kind === "menu-root"
+                    || launcherRow.modelData.kind === "menu-info")
+                    ? strings.t("launcher.omarchyMenuType")
+                  : launcherRow.modelData.kind === "menu-back" ? strings.t("launcher.menuBack")
+                  : launcherRow.modelData.kind === "folder" ? strings.t("launcher.folder")
+                  : launcherRow.modelData.kind === "file" ? strings.t("launcher.file")
+                  : strings.t("launcher.web")
+                font.pixelSize: 9
+              }
+
+              G {
+                id: launcherChevron
+                anchors { right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter }
+                visible: root.launcherMenuView && Number(launcherRow.modelData.childCount || 0) > 0
+                text: "›"
+                color: index === root.launcherIndex ? root.fg : root.dim
+                font.pixelSize: 19
+              }
+
+              MouseArea {
+                id: rowMouse
+                anchors.fill: parent
+                enabled: !launcherRow.modelData.disabled && launcherRow.modelData.kind !== "menu-info"
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onEntered: root.launcherIndex = launcherRow.index
+                onClicked: root.activateLauncherResult(launcherRow.modelData)
+              }
+            }
+          }
+
+          T {
+            anchors.centerIn: launcherList
+            visible: root.launcherResults.length === 0
+            text: strings.t("launcher.noResults")
+            font.pixelSize: 12
+          }
+
+          Item {
+            anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 18; rightMargin: 18; bottomMargin: 8 }
+            height: 20
+            T {
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.launcherMenuView
+                ? strings.t("launcher.menuHint")
+                : strings.t("launcher.hint")
+              font.pixelSize: 10
+            }
+            T {
+              anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+              text: root.launcherSearching ? strings.t("launcher.searching")
+                : strings.t("launcher.results").arg(root.launcherResults.length)
+              font.pixelSize: 10
+            }
           }
         }
       }
