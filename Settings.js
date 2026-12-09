@@ -24,6 +24,12 @@ function equal(a, b) {
   return JSON.stringify(a) === JSON.stringify(b)
 }
 
+// Live lyrics are on unless the entry explicitly turns them off. A new install
+// and a bare entry left by a disable/re-enable both default to the fourth card.
+function lyricsEnabled(value) {
+  return !(isRecord(value) && value.lyrics === false)
+}
+
 // fill(entry, saved) returns:
 //   settings: what the island should use now. The entry's own keys win, so an
 //             explicit "lyrics": false still turns lyrics off; keys the entry
@@ -55,4 +61,4 @@ function fill(entry, saved) {
   return { settings: settings, cache: cache, missing: missing }
 }
 
-module.exports = { isRecord: isRecord, copy: copy, equal: equal, fill: fill }
+module.exports = { isRecord: isRecord, copy: copy, equal: equal, fill: fill, lyricsEnabled: lyricsEnabled }

@@ -210,9 +210,9 @@ Item {
     onTriggered: root.syncPosition()
   }
 
-  // ---- Lyrics: off unless "lyrics": true. Each track is looked up once.
-  readonly property bool lyricsEnabled: !!(settings && settings.lyrics === true)
-  readonly property string lyricsUA: "OmaIsland/1.17.1 (+https://github.com/KushalMeghani1644/OmaIsland)"
+  // ---- Lyrics: on unless "lyrics": false. Each track is looked up once.
+  readonly property bool lyricsEnabled: Settings.lyricsEnabled(settings)
+  readonly property string lyricsUA: "OmaIsland/1.17.2 (+https://github.com/KushalMeghani1644/OmaIsland)"
   property var lyrics: null
   property int lyricsSerial: 0
   readonly property int lyricsPage: 3

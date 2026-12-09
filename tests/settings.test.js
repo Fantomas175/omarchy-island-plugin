@@ -70,3 +70,13 @@ test("non-records never become settings", () => {
     assert.equal(result.missing, null)
   }
 })
+
+test("lyrics are on unless the entry explicitly disables them", () => {
+  assert.equal(Settings.lyricsEnabled({}), true)
+  assert.equal(Settings.lyricsEnabled({ id: "p" }), true)
+  assert.equal(Settings.lyricsEnabled({ lyrics: true }), true)
+  assert.equal(Settings.lyricsEnabled({ lyrics: false }), false)
+  for (const value of [undefined, null, "x", 3, [], true]) {
+    assert.equal(Settings.lyricsEnabled(value), true)
+  }
+})

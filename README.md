@@ -45,7 +45,7 @@ a fresh screenshot, media and a hovering cursor.
 - Plugging in the charger plays a green arrival: the battery fills, a bolt pops
   in and a light sweeps across it, with the current percentage and time to full.
   Unplugging gets a quieter "On battery" flash.
-- Live lyrics: an optional fourth card synced to the track, looked up on LRCLIB.
+- Live lyrics: a fourth card synced to the track and on by default, looked up on LRCLIB.
 - System tray apps get a row of icons on the controls card: left-click for the
   app's primary action, middle-click for its secondary action, and right-click
   for the app's own menu inside the Island.
@@ -104,8 +104,9 @@ o.bind("SUPER + CTRL + ALT + L", "Live lyrics", "omarchy-shell io.github.kushalm
 
 The service-menu shortcuts open without moving the mouse. Switching between
 them briefly returns to the compact pill before opening the new menu. The live
-lyrics shortcut opens the lyrics card with the card transition; it requires
-`"lyrics": true` in the plugin settings. Escape folds a service menu away, and
+lyrics shortcut opens the lyrics card with the card transition. Live lyrics
+are on by default; set `"lyrics": false` in the plugin settings to turn them
+off. Escape folds a service menu away, and
 pressing its shortcut again toggles it closed.
 
 ## Install
@@ -167,7 +168,7 @@ The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edi
   "id": "io.github.kushalmeghani1644.island",
   "opacity": 0.7,
   "weather": false,
-  "lyrics": false,
+  "lyrics": true,
   "clocks": [
     { "label": "NYC", "tz": "America/New_York" },
     { "label": "CAI", "tz": "Africa/Cairo" }
@@ -179,7 +180,7 @@ The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edi
 |-----|---------|---------|
 | `opacity` | `0.7` | Pill background opacity, 0.3 to 1. Also adjustable with the Opacity slider on the pill's second card (hover the pill and swipe or click the page dots); the slider saves here. |
 | `autoHide` | `true` | Tuck the pill up into the top edge when idle, leaving a 3px sliver, so it does not cover app content. It comes back on its own for a hover on the sliver, any takeover, an empty desktop (the home page has no windows to cover), a new screenshot in `~/Pictures/Screenshots` (or `OMARCHY_SCREENSHOT_DIR`), media starting and track changes. It stays down while you are using it: a panel opened from the controls card holds it open, and a lost hover gets a 700ms grace before the tuck. Set to `false` to keep the pill always visible. |
-| `lyrics` | `false` | Live lyrics on a fourth card, highlighted in time with the track; tap a line to seek. Looks each track up on `https://lrclib.net` once while it plays, using the player's track metadata. |
+| `lyrics` | `true` | Live lyrics on a fourth card, highlighted in time with the track; tap a line to seek. On unless set to `false`. Looks each track up on `https://lrclib.net` once while it plays, using the player's track metadata. |
 | `weather` | `false` | Show the current temperature. Fetches `https://wttr.in/?format=%t` every 30 minutes; your IP is visible to that service. |
 | `clocks` | `[]` | Up to 3 world clocks. `tz` is an IANA timezone name. |
 
@@ -195,9 +196,10 @@ are installed.
 
 ## Privacy and network
 
-No network access unless `weather` or `lyrics` is `true`. Weather hits
-`https://wttr.in`; lyrics lookups send the current track's metadata to
-`https://lrclib.net`, once per track. The status script runs local
+Live lyrics are on by default, so while a track plays its metadata (title and
+artist) is sent to `https://lrclib.net` for the first lookup; set
+`"lyrics": false` to keep it local. Weather is off until `weather` is `true`
+and hits `https://wttr.in`. The status script runs local
 commands only (`pactl`, `fuser`, `omarchy ...`) to read mic, camera, recording,
 reminder and toggle state. Battery history is read from Omarchy's local
 `~/.local/state/omarchy/battery/usage.json` file.
