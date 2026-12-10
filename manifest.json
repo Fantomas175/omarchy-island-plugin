@@ -4,7 +4,7 @@
   "name": "OmaIsland",
   "version": "1.18.0.1",
   "author": "Kushal Meghani",
-  "description": "A Dynamic Island style pill for the Omarchy shell: a Super+Space replacement launcher for the full Omarchy menu tree, apps, files and the web, plus media, battery/Wi-Fi/Bluetooth menus, system tray apps, notifications, live lyrics and chips for the other bar widgets including third-party plugins. A maintained fork of Island.",
+  "description": "A Dynamic Island style pill for the Omarchy shell: a Super+Space replacement launcher for the full Omarchy menu tree, apps, files and the web, plus media, in-island weather, world-clock and AI-usage menus, battery/Wi-Fi/Bluetooth menus, system tray apps, notifications, live lyrics and chips for the other bar widgets including third-party plugins. A maintained fork of Island.",
   "kinds": [
     "service"
   ],

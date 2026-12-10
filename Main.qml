@@ -15,6 +15,7 @@ import qs.Commons as Commons
 import qs.Ui as Ui
 import "BatteryModel.js" as BatteryModel
 import "LauncherModel.js" as LauncherModel
+import "IslandMenus.js" as IslandMenus
 import "Lyrics.js" as Lyrics
 import "Settings.js" as Settings
 import "SystemModel.js" as SystemModel
@@ -33,13 +34,15 @@ Item {
 
   // Remote lookups run through fetch.sh, which stops curl at the byte budget
   // and prints nothing for oversized responses, so the shell never buffers an
-  // unbounded response while lyrics or weather are enabled.
+  // unbounded response; each caller chooses when it runs.
   readonly property string fetchScript: Qt.resolvedUrl("fetch.sh").toString().replace("file://", "")
   readonly property string searchScript: Qt.resolvedUrl("search.sh").toString().replace("file://", "")
   readonly property string barWidgetScript: Qt.resolvedUrl("bar-widgets.sh").toString().replace("file://", "")
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property int lyricsMaxBytes: 524288
-  readonly property int weatherMaxBytes: 4096
+  // wttr's j1 report carries current conditions and the next days in one
+  // bounded response (usually well under 64 KiB).
+  readonly property int weatherMaxBytes: 65536
 
   // Disabling a plugin makes the shell drop its shell.json entry, so it comes
   // back on re-enable with only an id: lyrics, weather, clocks and opacity are
@@ -75,6 +78,8 @@ Item {
         root.configReady = true
         root.reconcileSettings()
         var ids = ({})
+        var zones = []
+        root.weatherUnit = ""
         var layout = cfg && cfg.bar && cfg.bar.layout ? cfg.bar.layout : null
         if (layout) for (var section in layout) {
           var entries = layout[section]
@@ -83,9 +88,21 @@ Item {
             var barEntry = entries[j]
             var eid = barEntry && typeof barEntry === "object" ? barEntry.id : barEntry
             if (typeof eid === "string" && eid !== "") ids[eid] = true
+            if (eid === "omarchy.weather" && barEntry && typeof barEntry === "object")
+              root.weatherUnit = String(barEntry.unit || "")
+            // Elsewhen is the bar's world clock. When the island has no clocks
+            // of its own, its menu shows the cities already on the bar.
+            if (eid === "omarchy.elsewhen" && barEntry && Array.isArray(barEntry.cities))
+              for (var k = 0; k < barEntry.cities.length && zones.length < 6; k++) {
+                var city = barEntry.cities[k]
+                if (!city || typeof city.zone !== "string" || city.zone === "") continue
+                if (!/^[A-Za-z0-9_+\-\/]+$/.test(city.zone)) continue
+                zones.push({ label: String(city.name || city.zone.split("/").pop()), tz: city.zone })
+              }
           }
         }
         root.barWidgetIds = ids
+        root.barClockZones = zones
         root.refreshBarWidgets()
       } catch (e) { /* keep the last good settings while the file is mid-write */ }
     }
@@ -307,6 +324,7 @@ Item {
   property string settingsFocus: "battery"
   property string pendingSettingsFocus: "battery"
   property bool menuSwitching: false
+  readonly property var menuSections: ["battery", "wifi", "bluetooth", "weather", "clocks", "agents"]
   property bool pendingLyricsPage: false
   property bool settingsContextOpen: false
   property string settingsContextKind: ""
@@ -638,11 +656,97 @@ Item {
   property bool stRec: false
   property int stRem: 0
   property var clocks: []
+  property var clockOffsets: []
+  property var barClockZones: []
   property string weather: ""
-  readonly property var clockZones: settings && Array.isArray(settings.clocks)
+  property var weatherReport: null
+  property bool weatherLoading: false
+  property bool weatherRefreshPending: false
+  property bool weatherRequestTracking: false
+  property string weatherRequestUrl: ""
+  property string weatherRequestLocationQuery: ""
+  property string weatherRequestCountry: ""
+  property string weatherRequestUnit: ""
+  property string weatherRequestLocale: ""
+  property string weatherError: ""
+  property string weatherLocationRaw: ""
+  property string weatherUnit: ""
+  property var agentRows: []
+  property bool agentsLoading: false
+  readonly property string usageDir: stateDir + "/omarchy/agents/usage"
+  readonly property string weatherLocationQuery: IslandMenus.weatherLocationQuery(weatherLocationRaw)
+  readonly property string weatherCountry: IslandMenus.weatherCountry(weatherLocationRaw)
+  readonly property string weatherUrl: "https://wttr.in/" + weatherLocationQuery + "?format=j1"
+  readonly property var configuredClockZones: settings && Array.isArray(settings.clocks)
     ? settings.clocks.filter(function(c) { return c && typeof c.tz === "string" && /^[A-Za-z0-9_+\-\/]+$/.test(c.tz) }).slice(0, 3) : []
-  readonly property var cityNames: clockZones.map(function(c) { return String(c.label || c.tz.split("/").pop()).slice(0, 5) })
+  // The island's own clocks win; with none configured, follow the Elsewhen
+  // widget already on the bar so the menu is never empty for no reason.
+  readonly property var clockZones: configuredClockZones.length > 0 ? configuredClockZones : barClockZones
+  readonly property var clockLabels: clockZones.map(function(c) { return String(c.label || c.tz.split("/").pop()) })
+  readonly property var cityNames: clockLabels.map(function(label) { return label.slice(0, 5) })
   readonly property bool weatherEnabled: !!(settings && settings.weather === true)
+  readonly property string weatherMeasurementLocale:
+    Quickshell.env("LC_ALL") || Quickshell.env("LC_MEASUREMENT") || Quickshell.env("LANG") || Qt.locale().name
+  function weatherImperial(raw) {
+    return IslandMenus.useImperial(weatherMeasurementLocale,
+      weatherCountry || IslandMenus.weatherReportCountry(raw), weatherUnit)
+  }
+  function refreshWeatherIfShown() {
+    if (root.weatherEnabled || (root.settingsMenuOpen && root.settingsFocus === "weather")) root.refreshWeather(true)
+  }
+  onWeatherUrlChanged: refreshWeatherIfShown()
+  onWeatherCountryChanged: refreshWeatherIfShown()
+  onWeatherUnitChanged: refreshWeatherIfShown()
+  onWeatherEnabledChanged: refreshWeatherIfShown()
+  readonly property var weatherDetails: {
+    var r = weatherReport
+    if (!r) return []
+    return [
+      { label: strings.t("weather.feels"), value: r.feels || "—" },
+      { label: strings.t("weather.humidity"), value: r.humidity || "—" },
+      { label: strings.t("weather.wind"), value: r.wind || "—" },
+      { label: strings.t("weather.rain"), value: r.precip || "—" }
+    ]
+  }
+  readonly property var weatherDays: weatherReport && Array.isArray(weatherReport.days) ? weatherReport.days : []
+  readonly property string weatherMenuStatus: {
+    if (!weatherReport) return weatherLoading ? strings.t("weather.updating") : (weatherError !== "" ? weatherError : "—")
+    var status = (weatherReport.location !== "" ? weatherReport.location + " · " : "") + weatherReport.condition
+    return weatherError !== "" ? status + " · " + weatherError : status
+  }
+  readonly property var clockRows: {
+    var out = []
+    var localOffset = -new Date().getTimezoneOffset()
+    var now = clock.date
+    out.push({
+      label: strings.t("clocks.local"),
+      time: Qt.formatTime(now, "HH:mm"),
+      sub: Qt.formatDate(now, "ddd, d MMM"),
+      offset: "", day: now.getHours() >= 6 && now.getHours() < 18
+    })
+    for (var i = 0; i < clockZones.length; i++) {
+      var time = i < clocks.length ? String(clocks[i] || "") : ""
+      out.push({
+        label: clockLabels[i] || String(clockZones[i].tz).split("/").pop(),
+        time: time,
+        sub: clockZones[i].tz,
+        offset: IslandMenus.offsetLabel(clockOffsets[i], localOffset),
+        day: IslandMenus.isDayTime(time)
+      })
+    }
+    return out
+  }
+  readonly property string clocksMenuStatus: clockZones.length > 0
+    ? strings.tn("clocks.count", clockZones.length).arg(clockZones.length)
+    : strings.t("clocks.empty")
+  readonly property bool agentsAlert: IslandMenus.anyLimitNear(agentRows)
+  readonly property string agentsMenuStatus: agentRows.length > 0
+    ? strings.tn("agents.count", agentRows.length).arg(agentRows.length) + " · "
+      + IslandMenus.formatTokens(IslandMenus.totalToday(agentRows)) + " " + strings.t("agents.today")
+    : (agentsLoading ? strings.t("agents.reading") : strings.t("agents.empty"))
+  readonly property bool showWeatherCompact: weatherEnabled && weatherReport !== null
+  readonly property bool showClockCompact: clockZones.length > 0
+  readonly property bool showAgentsCompact: agentRows.length > 0
   readonly property var statusItems: [
     { kind: "dnd", label: "Silence notifications", glyph: "󰂛", on: stDnd, urgent: false },
     { kind: "night", label: "Night light", glyph: "󰔎", on: stNight, urgent: false },
@@ -682,15 +786,21 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var tz = []
+        var offsets = []
         text.split("\n").forEach(function(l) {
           if (l.indexOf("rec=") === 0) root.stRec = l.slice(4) === "1"
           else if (l.indexOf("rem=") === 0) root.stRem = parseInt(l.slice(4)) || 0
-          else if (l.indexOf("tz=") === 0) tz.push(l.slice(3))
+          else if (l.indexOf("tz=") === 0) {
+            var parts = l.slice(3).split("|")
+            tz.push(parts[0] || "")
+            offsets.push(parts[1] || "")
+          }
           else if (l.indexOf("dnd=") === 0) root.stDnd = l.slice(4) === "on"
           else if (l.indexOf("night=") === 0) root.stNight = l.slice(6) === "true"
           else if (l.indexOf("awake=") === 0) root.stAwake = l.slice(6) === "true"
         })
         root.clocks = tz
+        root.clockOffsets = offsets
       }
     }
   }
@@ -699,20 +809,102 @@ Item {
     command: ["omarchy-sudo-passwordless", "--active"]
     onExited: function(code) { root.stSudo = code === 0 }
   }
+  FileView {
+    id: weatherLocationFile
+    path: (Quickshell.env("HOME") || root.homeDir) + "/.local/state/omarchy/settings/weather.json"
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.weatherLocationRaw = text()
+    onLoadFailed: root.weatherLocationRaw = ""
+    onFileChanged: reload()
+  }
   Process {
     id: weatherProc
-    command: [root.fetchScript, String(root.weatherMaxBytes), "https://wttr.in/?format=%t"]
+    command: [root.fetchScript, String(root.weatherMaxBytes), root.weatherUrl]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: { var t = text.trim(); if (t.length > 0 && t.length < 24 && t.indexOf("<") < 0) root.weather = t }
+      onStreamFinished: root.applyWeather(text)
     }
+    onExited: {
+      root.weatherLoading = false
+      root.weatherRequestTracking = false
+      if (root.weatherRefreshPending) {
+        root.weatherRefreshPending = false
+        Qt.callLater(function() { root.refreshWeather(true) })
+      }
+    }
+  }
+  function applyWeather(raw) {
+    if (root.weatherRequestTracking
+        && (root.weatherRequestUrl !== root.weatherUrl
+          || root.weatherRequestLocationQuery !== root.weatherLocationQuery
+          || root.weatherRequestCountry !== root.weatherCountry
+          || root.weatherRequestUnit !== root.weatherUnit
+          || root.weatherRequestLocale !== root.weatherMeasurementLocale)) return
+    var report = null
+    try { report = IslandMenus.parseWttrReport(raw, root.weatherImperial(raw), Date.now()) } catch (e) { report = null }
+    if (report) {
+      root.weatherReport = report
+      root.weather = report.temp
+      root.weatherError = ""
+    } else {
+      root.weatherError = strings.t("weather.unavailable")
+    }
+    root.weatherLoading = false
+  }
+  function refreshWeather(force) {
+    if (weatherProc.running) {
+      if (force) root.weatherRefreshPending = true
+      return
+    }
+    if (!force && !root.weatherEnabled && !(root.settingsMenuOpen && root.settingsFocus === "weather")) return
+    root.weatherRequestUrl = root.weatherUrl
+    root.weatherRequestLocationQuery = root.weatherLocationQuery
+    root.weatherRequestCountry = root.weatherCountry
+    root.weatherRequestUnit = root.weatherUnit
+    root.weatherRequestLocale = root.weatherMeasurementLocale
+    root.weatherRequestTracking = true
+    root.weatherLoading = true
+    weatherProc.running = true
+  }
+  // Every stock-collector record is local; read it and start nothing. Keep
+  // valid providers even when another file is absent, empty or mid-write.
+  Process {
+    id: agentsProc
+    command: ["sh", "-c",
+      "for file in \"$1\"/*.json; do [ -e \"$file\" ] || continue; rendered=$(jq -c . \"$file\" 2>/dev/null) && printf '%s\\n' \"$rendered\" || :; done | jq -s '.' 2>/dev/null",
+      "sh", root.usageDir]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyAgents(text)
+    }
+    onExited: root.agentsLoading = false
+  }
+  function applyAgents(raw) {
+    var rows = []
+    try { rows = IslandMenus.parseAgents(raw) } catch (e) { rows = [] }
+    root.agentRows = rows
+    root.agentsLoading = false
+  }
+  function refreshAgents() {
+    if (agentsProc.running) return
+    root.agentsLoading = true
+    agentsProc.running = true
   }
   function refreshStatus() { if (!statusProc.running) statusProc.running = true }
   Timer { interval: 30000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refreshStatus() }
-  Timer { interval: 1800000; running: true; repeat: true; triggeredOnStart: true; onTriggered: if (root.weatherEnabled && !weatherProc.running) weatherProc.running = true }
+  Timer { interval: 1800000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refreshWeather(false) }
+  Timer { interval: 300000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refreshAgents() }
+  Timer {
+    interval: 60000
+    running: root.settingsMenuOpen && root.settingsFocus === "agents"
+    repeat: true
+    onTriggered: root.refreshAgents()
+  }
   Timer { id: sudoRecheck; interval: 4000; onTriggered: if (!sudoProc.running) sudoProc.running = true }
   Component.onCompleted: {
     sudoProc.running = true
+    refreshAgents()
     if (!shotProc.running) shotProc.running = true
     // Fetch Omarchy's command catalog before the launcher is opened: scanning
     // the installed command metadata takes long enough to otherwise show only
@@ -862,7 +1054,7 @@ Item {
     function setPage(n: string): string { root.page = Math.max(0, Math.min(root.pageCount - 1, parseInt(n) || 0)); return "ok" }
     function menu(section: string): string {
       var s = String(section || "")
-      if (s !== "battery" && s !== "wifi" && s !== "bluetooth") return "invalid"
+      if (root.menuSections.indexOf(s) < 0) return "invalid"
       root.toggleSettingsMenu(s)
       return root.settingsMenuOpen ? root.settingsFocus : "closed"
     }
@@ -1997,13 +2189,24 @@ Item {
   }
   Timer { id: panelFold; interval: 600; onTriggered: root.hovered = false }
   onPanelOpenChanged: if (panelOpen && panelFold.running) { panelFold.stop(); hovered = false }
+  // Weather, Elsewhen and Agents are drawn by the island now, so their bar
+  // chips and footer buttons open the matching internal menu instead of the
+  // stock panel.
+  function menuForBarWidget(id) {
+    if (sameWidget(String(id), "omarchy.weather")) return "weather"
+    if (sameWidget(String(id), "omarchy.elsewhen")) return "clocks"
+    if (sameWidget(String(id), "omarchy.agents")) return "agents"
+    return ""
+  }
   function openPanel(id) {
+    var menu = menuForBarWidget(id)
+    if (menu !== "") { toggleSettingsMenu(menu); return }
     if (!hasAccessibleBarWidget(id)) return
     panelFold.restart()
     Quickshell.execDetached([root.barWidgetScript, "open", String(id)])
   }
   function toggleSettingsMenu(section) {
-    if (section !== "battery" && section !== "wifi" && section !== "bluetooth") return
+    if (root.menuSections.indexOf(section) < 0) return
     if (trayMenuOpen) closeTrayMenu()
     if (menuSwitching) {
       pendingLyricsPage = false
@@ -2207,7 +2410,11 @@ Item {
       closeSettingsContext()
       if (wifiPromptOpen) closeWifiPrompt()
     }
-    if (settingsMenuOpen) Qt.callLater(function() { if (keyCatcher) keyCatcher.forceActiveFocus() })
+    if (settingsMenuOpen) {
+      if (settingsFocus === "weather") refreshWeather(true)
+      else if (settingsFocus === "agents") refreshAgents()
+      Qt.callLater(function() { if (keyCatcher) keyCatcher.forceActiveFocus() })
+    }
   }
 
   // ---- System tray: the same StatusNotifierItems the bar's tray reads.
@@ -2518,14 +2725,25 @@ Item {
   }
 
   readonly property string settingsTitle: settingsFocus === "wifi" ? strings.t("wifi.title")
-    : settingsFocus === "bluetooth" ? strings.t("bluetooth.title") : strings.t("battery.title")
+    : settingsFocus === "bluetooth" ? strings.t("bluetooth.title")
+    : settingsFocus === "weather" ? strings.t("weather.title")
+    : settingsFocus === "clocks" ? strings.t("clocks.title")
+    : settingsFocus === "agents" ? strings.t("agents.title")
+    : strings.t("battery.title")
   readonly property string settingsGlyph: settingsFocus === "wifi"
       ? (root.connectedWifi ? "󰤨" : (Networking.wifiEnabled ? "󰤭" : "󰤮"))
     : settingsFocus === "bluetooth"
       ? (root.btAdapter && root.btAdapter.enabled ? (root.btConnectedName !== "" ? "󰂱" : "󰂯") : "󰂲")
+    : settingsFocus === "weather"
+      ? (root.weatherReport ? root.weatherReport.glyph : "󰖐")
+    : settingsFocus === "clocks" ? "󰥔"
+    : settingsFocus === "agents" ? "󱚣"
     : root.batteryGlyph
   readonly property string settingsStatus: settingsFocus === "wifi" ? root.wifiLabel
     : settingsFocus === "bluetooth" ? root.btLabel
+    : settingsFocus === "weather" ? root.weatherMenuStatus
+    : settingsFocus === "clocks" ? root.clocksMenuStatus
+    : settingsFocus === "agents" ? root.agentsMenuStatus
     : root.batteryStateLabel + (root.batteryInfo.rate ? " · " + root.batteryReading("rate") : "")
 
   // ---- Battery: live UPower state, readings and the persisted 24-hour tally.
@@ -2733,6 +2951,7 @@ Item {
 
   // ---- Geometry. A floating capsule that grows downward when it has news.
   readonly property real compactW: (hasMedia ? 222 : 132) + activeCount * 20
+    + (showWeatherCompact ? 22 : 0) + (showClockCompact ? 22 : 0) + (showAgentsCompact ? 22 : 0)
   readonly property real compactH: 32
   readonly property real topGap: 4
   readonly property real maxCardW: 460
@@ -3224,6 +3443,32 @@ Item {
             elide: Text.ElideRight
             anchors.verticalCenter: parent.verticalCenter
           }
+          RoundChip {
+            visible: root.showWeatherCompact
+            box: 18; glyphSize: 11
+            glyph: root.weatherReport ? root.weatherReport.glyph : "󰖐"
+            tip: root.weatherReport
+              ? root.weatherReport.temp + " · " + root.weatherReport.condition + " · " + strings.t("weather.title")
+              : strings.t("weather.title")
+            onHit: root.toggleSettingsMenu("weather")
+          }
+          RoundChip {
+            visible: root.showClockCompact
+            box: 18; glyphSize: 11
+            glyph: "󰥔"
+            tip: strings.t("clocks.title")
+            onHit: root.toggleSettingsMenu("clocks")
+          }
+          RoundChip {
+            visible: root.showAgentsCompact
+            box: 18; glyphSize: 11
+            glyph: "󱚣"
+            ink: root.agentsAlert ? root.urgent : root.fg
+            active: root.agentsAlert
+            activeFill: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.22)
+            tip: strings.t("agents.title") + (root.agentsAlert ? " · " + strings.t("agents.nearLimit") : "")
+            onHit: root.toggleSettingsMenu("agents")
+          }
           Repeater {
             model: root.privacyItems.filter(function(i) { return i.on })
             delegate: G {
@@ -3645,21 +3890,48 @@ Item {
             }
           }
 
-          T {
+          Row {
             anchors { right: parent.right; verticalCenter: parent.verticalCenter }
-            font.pixelSize: 10
-            MouseArea {
-              anchors.fill: parent; acceptedButtons: Qt.NoButton
-              hoverEnabled: true
-              onEntered: root.showTip("Weather and world clocks", parent)
-              onExited: root.hideTip(parent)
+            spacing: 4
+            RoundChip {
+              box: 24
+              glyph: root.weatherReport ? root.weatherReport.glyph : "󰖐"
+              tip: root.weatherReport
+                ? root.weatherReport.temp + " · " + root.weatherReport.condition + " · " + strings.t("weather.title")
+                : strings.t("weather.title")
+              onHit: root.toggleSettingsMenu("weather")
             }
-            text: {
-              var parts = []
-              if (root.weatherEnabled && root.weather !== "") parts.push(root.weather)
-              for (var i = 0; i < root.clocks.length && i < root.cityNames.length; i++)
-                parts.push(root.cityNames[i] + " " + root.clocks[i])
-              return parts.join("   ")
+            T {
+              visible: root.weatherEnabled && root.weather !== ""
+              text: root.weather
+              font.pixelSize: 10
+              anchors.verticalCenter: parent.verticalCenter
+            }
+            T {
+              visible: root.clocks.length > 0
+              text: {
+                var parts = []
+                for (var i = 0; i < root.clocks.length && i < root.cityNames.length && i < 3; i++)
+                  parts.push(root.cityNames[i] + " " + root.clocks[i])
+                return parts.join("   ")
+              }
+              font.pixelSize: 10
+              anchors.verticalCenter: parent.verticalCenter
+            }
+            RoundChip {
+              box: 24
+              glyph: "󰥔"
+              tip: strings.t("clocks.title")
+              onHit: root.toggleSettingsMenu("clocks")
+            }
+            RoundChip {
+              box: 24
+              glyph: "󱚣"
+              ink: root.agentsAlert ? root.urgent : root.fg
+              active: root.agentsAlert
+              activeFill: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.22)
+              tip: strings.t("agents.title") + (root.agentsAlert ? " · " + strings.t("agents.nearLimit") : "")
+              onHit: root.toggleSettingsMenu("agents")
             }
           }
         }
@@ -3978,6 +4250,18 @@ Item {
                 }
                 foreground: root.fg; accent: root.accent
                 trackHeight: 20
+              }
+              IconBtn {
+                visible: root.settingsFocus === "weather" || root.settingsFocus === "clocks"
+                  || root.settingsFocus === "agents"
+                glyph: "󰑓"; box: 24; ink: root.dim
+                tip: strings.t("menu.refresh")
+                anchors.verticalCenter: parent.verticalCenter
+                onHit: {
+                  if (root.settingsFocus === "weather") root.refreshWeather(true)
+                  else if (root.settingsFocus === "agents") root.refreshAgents()
+                  else root.refreshStatus()
+                }
               }
               IconBtn { glyph: "󰅖"; box: 24; ink: root.dim; anchors.verticalCenter: parent.verticalCenter; onHit: root.closeSettingsMenu() }
             }
@@ -4321,6 +4605,320 @@ Item {
             }
           }
 
+          // ---- Weather section: current conditions and the next days.
+          Column {
+            opacity: root.settingsFocus === "weather" ? 1 : 0
+            visible: opacity > 0.01
+            x: 18; y: 54; width: parent.width - 36
+            spacing: 8
+
+            Row {
+              width: parent.width; height: 60; spacing: 12
+              G {
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.weatherReport ? root.weatherReport.glyph : "󰖐"
+                color: root.weatherReport ? root.accent : root.dim
+                font.pixelSize: 40
+              }
+              Column {
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width - 64
+                spacing: 1
+                T {
+                  text: root.weatherReport ? root.weatherReport.temp : "—"
+                  color: root.fg; font.pixelSize: 28; font.bold: true
+                }
+                T {
+                  width: parent.width
+                  text: root.weatherReport ? root.weatherReport.condition : strings.t("weather.updating")
+                  elide: Text.ElideRight
+                  color: root.fg; font.pixelSize: 12
+                }
+                T {
+                  width: parent.width
+                  text: root.weatherReport && root.weatherReport.location !== ""
+                    ? root.weatherReport.location : strings.t("weather.local")
+                  elide: Text.ElideRight
+                  font.pixelSize: 9
+                }
+              }
+            }
+
+            Row {
+              width: parent.width; height: 30; spacing: 8
+              Repeater {
+                model: root.weatherDetails
+                delegate: Column {
+                  required property var modelData
+                  width: (parent.width - 24) / 4
+                  spacing: 2
+                  T { width: parent.width; text: modelData.label; font.pixelSize: 8; elide: Text.ElideRight }
+                  T { width: parent.width; text: modelData.value; color: root.fg; font.pixelSize: 11; elide: Text.ElideRight }
+                }
+              }
+            }
+
+            Item {
+              width: parent.width; height: 12
+              T {
+                anchors.verticalCenter: parent.verticalCenter
+                text: strings.t("weather.forecast").toUpperCase(); font.pixelSize: 8
+              }
+              T {
+                anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                visible: root.weatherLoading
+                text: strings.t("weather.updating"); font.pixelSize: 9
+              }
+            }
+
+            Row {
+              width: parent.width; height: 48; spacing: 8
+              Repeater {
+                model: root.weatherDays
+                delegate: Column {
+                  required property var modelData
+                  width: (parent.width - 16) / 3
+                  spacing: 1
+                  T {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: modelData.label; font.pixelSize: 9
+                  }
+                  G {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: modelData.glyph; font.pixelSize: 18
+                  }
+                  T {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: modelData.high + " / " + modelData.low
+                    color: root.fg; font.pixelSize: 10
+                  }
+                }
+              }
+            }
+
+            T {
+              width: parent.width
+              visible: root.weatherError !== ""
+              text: root.weatherError
+              wrapMode: Text.WordWrap
+              font.pixelSize: 10
+            }
+          }
+
+          // ---- World clock section: home on top, then every configured zone.
+          Column {
+            opacity: root.settingsFocus === "clocks" ? 1 : 0
+            visible: opacity > 0.01
+            x: 18; y: 54; width: parent.width - 36
+            spacing: 2
+
+            Item {
+              width: parent.width; height: 16
+              T {
+                anchors.verticalCenter: parent.verticalCenter
+                text: strings.t("clocks.cities").toUpperCase(); font.pixelSize: 9
+              }
+              T {
+                anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                text: root.clockZones.length + ""; font.pixelSize: 9
+              }
+            }
+
+            Flickable {
+              id: clockList
+              width: parent.width
+              height: Math.min(clockColumn.implicitHeight, root.maxCardH - 54 - 16 - 8)
+              contentWidth: width
+              contentHeight: clockColumn.implicitHeight
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+              flickableDirection: Flickable.VerticalFlick
+              interactive: contentHeight > height
+              Column {
+                id: clockColumn
+                width: clockList.width
+                spacing: 2
+                Repeater {
+                  model: root.clockRows
+                  delegate: Item {
+                    required property var modelData
+                    width: parent.width; height: 38
+                    G {
+                      id: clockDayGlyph
+                      anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+                      text: modelData.day ? "󰖙" : "󰖔"
+                      color: modelData.day ? root.accent : root.dim
+                      font.pixelSize: 14
+                    }
+                    Column {
+                      anchors {
+                        left: clockDayGlyph.right; leftMargin: 10
+                        right: clockTime.left; rightMargin: 10
+                        verticalCenter: parent.verticalCenter
+                      }
+                      spacing: 1
+                      T {
+                        width: parent.width
+                        text: modelData.label
+                        elide: Text.ElideRight
+                        color: root.fg; font.pixelSize: 11; font.bold: true
+                      }
+                      T {
+                        width: parent.width
+                        text: modelData.sub
+                        elide: Text.ElideRight
+                        font.pixelSize: 8
+                      }
+                    }
+                    Column {
+                      id: clockTime
+                      anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                      width: 74
+                      spacing: 1
+                      T {
+                        width: parent.width
+                        horizontalAlignment: Text.AlignRight
+                        text: modelData.time
+                        color: root.fg; font.pixelSize: 16; font.bold: true
+                      }
+                      T {
+                        width: parent.width
+                        horizontalAlignment: Text.AlignRight
+                        text: modelData.offset
+                        visible: modelData.offset !== ""
+                        font.pixelSize: 8
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            T {
+              width: parent.width
+              visible: root.clockZones.length === 0
+              text: strings.t("clocks.empty")
+              wrapMode: Text.WordWrap
+              font.pixelSize: 10
+            }
+          }
+
+          // ---- AI usage section: the stock collector's records, compact.
+          Column {
+            opacity: root.settingsFocus === "agents" ? 1 : 0
+            visible: opacity > 0.01
+            x: 18; y: 54; width: parent.width - 36
+            spacing: 2
+
+            Item {
+              width: parent.width; height: 16
+              T {
+                anchors.verticalCenter: parent.verticalCenter
+                text: strings.t("agents.header").toUpperCase(); font.pixelSize: 9
+              }
+              T {
+                anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                text: IslandMenus.formatTokens(IslandMenus.totalToday(root.agentRows)) + " " + strings.t("agents.today")
+                font.pixelSize: 9
+              }
+            }
+
+            Flickable {
+              id: agentList
+              width: parent.width
+              height: Math.min(agentColumn.implicitHeight, root.maxCardH - 54 - 16 - 8)
+              contentWidth: width
+              contentHeight: agentColumn.implicitHeight
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+              flickableDirection: Flickable.VerticalFlick
+              interactive: contentHeight > height
+              Column {
+                id: agentColumn
+                width: agentList.width
+                spacing: 2
+                Repeater {
+                  model: root.agentRows
+                  delegate: Item {
+                    required property var modelData
+                    width: parent.width; height: modelData.limits.length > 0 ? 56 : 44
+                    T {
+                      anchors { left: parent.left; top: parent.top }
+                      width: parent.width - 100
+                      text: modelData.name
+                      elide: Text.ElideRight
+                      color: root.fg; font.pixelSize: 11; font.bold: true
+                    }
+                    T {
+                      anchors { right: parent.right; top: parent.top }
+                      text: modelData.todayText
+                      color: root.fg; font.pixelSize: 9
+                    }
+                    T {
+                      anchors { left: parent.left; top: parent.top; topMargin: 17 }
+                      width: parent.width - 100
+                      text: modelData.status !== "" ? modelData.status
+                        : (modelData.tier !== "" ? modelData.tier : strings.t("agents.noLimits"))
+                      elide: Text.ElideRight
+                      font.pixelSize: 8
+                    }
+                    Column {
+                      anchors { right: parent.right; top: parent.top; topMargin: 17 }
+                      width: 92
+                      spacing: 2
+                      visible: modelData.limits.length > 0
+                      T {
+                        width: parent.width
+                        horizontalAlignment: Text.AlignRight
+                        text: modelData.limitLabel + " "
+                          + Math.round(modelData.limitPercent * 100) + "%"
+                        color: modelData.limitPercent >= 0.9 ? root.urgent : root.dim
+                        font.pixelSize: 8
+                      }
+                      Rectangle {
+                        width: parent.width; height: 4; radius: 2; color: root.chip
+                        Rectangle {
+                          width: parent.width * IslandMenus.clamp01(modelData.limitPercent)
+                          height: parent.height; radius: 2
+                          color: modelData.limitPercent >= 0.9 ? root.urgent : root.accent
+                        }
+                      }
+                      T {
+                        width: parent.width
+                        horizontalAlignment: Text.AlignRight
+                        visible: IslandMenus.formatResetAt(modelData.limitResetAt, clock.date.getTime()) !== ""
+                        text: IslandMenus.formatResetAt(modelData.limitResetAt, clock.date.getTime())
+                        font.pixelSize: 8
+                        elide: Text.ElideRight
+                      }
+                    }
+                    T {
+                      anchors { right: parent.right; top: parent.top; topMargin: 18 }
+                      visible: modelData.limits.length === 0 && modelData.balanceText !== ""
+                      text: modelData.balanceText + " " + strings.t("agents.left")
+                      color: root.fg; font.pixelSize: 9
+                    }
+                    T {
+                      anchors { right: parent.right; top: parent.top; topMargin: 18 }
+                      visible: modelData.limits.length === 0 && modelData.balanceText === ""
+                        && modelData.spendText !== ""
+                      text: modelData.spendText
+                      color: root.fg; font.pixelSize: 9
+                    }
+                  }
+                }
+              }
+            }
+
+            T {
+              width: parent.width
+              visible: root.agentRows.length === 0
+              text: root.agentsLoading ? strings.t("agents.reading") : strings.t("agents.empty")
+              wrapMode: Text.WordWrap
+              font.pixelSize: 10
+            }
+          }
+
           // ---- Row action menu: floats over the list so the card stays put.
           Item {
             id: settingsContextLayer
@@ -4593,13 +5191,13 @@ Item {
           }
         }
 
-        // Shortcuts are part of the island surface, not the bar: battery,
-        // Wi-Fi and Bluetooth sit in the card's top-right corner.
+        // Shortcuts are part of the island surface, not the bar: all six
+        // menus sit in the card's top-right corner.
         Row {
           id: settingsShortcutButtons
           x: parent.width - width - 16
           y: 14
-          width: 110; height: 24
+          width: 194; height: 24
           spacing: 4
           z: 10
           visible: root.takeover === "" && root.expanded && !root.settingsMenuOpen && !root.trayMenuOpen && !root.launcherOpen && root.page === 0
@@ -4641,6 +5239,27 @@ Item {
             ink: root.btAdapter && root.btAdapter.enabled ? root.fg : root.dim
             tip: "Bluetooth settings"
             onHit: root.toggleSettingsMenu("bluetooth")
+          }
+          RoundChip {
+            box: 24
+            glyph: root.weatherReport ? root.weatherReport.glyph : "󰖐"
+            tip: strings.t("weather.title")
+            onHit: root.toggleSettingsMenu("weather")
+          }
+          RoundChip {
+            box: 24
+            glyph: "󰥔"
+            tip: strings.t("clocks.title")
+            onHit: root.toggleSettingsMenu("clocks")
+          }
+          RoundChip {
+            box: 24
+            glyph: "󱚣"
+            ink: root.agentsAlert ? root.urgent : root.fg
+            active: root.agentsAlert
+            activeFill: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.22)
+            tip: strings.t("agents.title")
+            onHit: root.toggleSettingsMenu("agents")
           }
         }
 
