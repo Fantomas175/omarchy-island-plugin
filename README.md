@@ -49,6 +49,10 @@ a fresh screenshot, media and a hovering cursor.
 - System tray apps get a row of icons on the controls card: left-click for the
   app's primary action, middle-click for its secondary action, and right-click
   for the app's own menu inside the Island.
+- The controls card also mirrors the bar's widgets. Third-party plugins that
+  live on the bar get a chip that opens the same panel or popup the bar widget
+  opens, so replacing the bar does not strand them; the stock weather,
+  world-clock and Shure MV7+ widgets get one too.
 - A full launcher in the pill: Super+Space turns the Island into a search
   field for applications, Omarchy commands, files and folders, and the web.
   Results are keyboard-navigable (arrows, Tab, Enter, Escape) and launch apps,
@@ -94,6 +98,22 @@ icon names the app. More than a dozen apps collapse into a "+N" chip; the bar's
 tray drawer remains the place to pin or hide them.
 
 ![A tray app's own menu opened inside the Island](preview-tray.png)
+
+## Other bar widgets
+
+The controls card mirrors the rest of the bar. Any widget on the bar that can
+open a panel or popup — third-party plugins included — gets a chip beside the
+stock panel chips, with the plugin's own display name in the tooltip. The
+Island reads the running shell's effective bar layout, so adding, moving or
+removing a widget on the bar adds, moves or removes its chip.
+
+Widgets that only display state and react to a click — the update badge,
+keyboard layout and night-light schedule — have no panel to open, so they get
+no chip: there is no generic way to replay a bar widget's click from outside
+the bar. The Island's own status row already covers the night-light state. The
+chips open widgets through the shell first and fall back to the widget's own IPC
+(`show`, then `open`, then `toggle`), so popup-based widgets that do not expose
+the shell's open/close/opened contract still work.
 
 ### Keyboard shortcuts
 

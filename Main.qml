@@ -36,6 +36,7 @@ Item {
   // unbounded response while lyrics or weather are enabled.
   readonly property string fetchScript: Qt.resolvedUrl("fetch.sh").toString().replace("file://", "")
   readonly property string searchScript: Qt.resolvedUrl("search.sh").toString().replace("file://", "")
+  readonly property string barWidgetScript: Qt.resolvedUrl("bar-widgets.sh").toString().replace("file://", "")
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property int lyricsMaxBytes: 524288
   readonly property int weatherMaxBytes: 4096
@@ -85,6 +86,7 @@ Item {
           }
         }
         root.barWidgetIds = ids
+        root.refreshBarWidgets()
       } catch (e) { /* keep the last good settings while the file is mid-write */ }
     }
   }
@@ -953,7 +955,8 @@ Item {
         tray: root.trayItems.map(function(t) { return String(t.id || "") }),
         zone: [Math.round(hitZone.x), Math.round(hitZone.y), Math.round(hitZone.width), Math.round(hitZone.height)],
         pillH: Math.round(pill.height),
-        controls: root.panelControls.map(function(c) { return c.id }) })
+        controls: root.panelControls.map(function(c) { return c.id }),
+        widgets: root.barWidgets.map(function(w) { return w.id }) })
     }
   }
 
@@ -1907,12 +1910,97 @@ Item {
     return c.id !== "omarchy.network" && c.id !== "omarchy.bluetooth"
       && c.id !== "omarchy.audio" && c.id !== "omarchy.monitor" && hasBarEntry(c.id)
   })
+
+  // ---- Extra bar widgets: anything else living on the bar gets a chip here,
+  //      including third-party plugins. Stock widgets the Island already
+  //      covers (clock, workspaces, tray, sliders and the six panels above)
+  //      stay out so the row does not repeat them.
+  property var barWidgets: []
+  readonly property var nativeBarWidgets: [
+    "omarchy.clock", "omarchy.workspaces", "omarchy.menu", "omarchy.tray",
+    "omarchy.indicators", "omarchy.spacer", "omarchy.active-window",
+    "omarchy.microphone", "omarchy.network", "omarchy.bluetooth",
+    "omarchy.audio", "omarchy.agents", "omarchy.power", "omarchy.monitor"
+  ]
+  readonly property var barWidgetGlyphs: ({
+    "omarchy.weather": "󰖐",
+    "omarchy.elsewhen": "󰥔",
+    "omarchy.mv7plus": "󰍬",
+    "omarchy.system-update": "󰚰",
+    "omarchy.keyboard-layout": "󰌌",
+    "kushal.pomodoro": "󰔛",
+    "devinblack001.sysinfo": "󰍛",
+    "crmne.lyrics": "\u{F0370}",
+    "lutfi.glass": "󰾆",
+    "kushal.nightlight-schedule": "󰔎"
+  })
+  function isNativeBarWidget(id) {
+    for (var i = 0; i < nativeBarWidgets.length; i++)
+      if (sameWidget(String(id), nativeBarWidgets[i])) return true
+    return false
+  }
+  function barWidgetGlyph(id, name) {
+    for (var key in barWidgetGlyphs)
+      if (sameWidget(String(id), key)) return barWidgetGlyphs[key]
+    var stem = String(name || id).replace(/^omarchy\./, "")
+    var match = stem.match(/[A-Za-z0-9]/)
+    return match ? match[0].toUpperCase() : "󰐱"
+  }
+  function hasAccessibleBarWidget(id) {
+    if (hasBarEntry(id)) return true
+    for (var i = 0; i < barWidgets.length; i++)
+      if (barWidgets[i].id === id) return true
+    return false
+  }
+  Process {
+    id: barWidgetsProc
+    command: [root.barWidgetScript, "list"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.applyBarWidgets(text)
+    }
+  }
+  property int barWidgetTries: 0
+  // The shell may still be coming up at login, so probe a few times; later
+  // refreshes come from shell.json changes.
+  Timer {
+    interval: 1500
+    running: root.barWidgetTries < 3
+    repeat: true
+    onTriggered: { root.barWidgetTries++; root.refreshBarWidgets() }
+  }
+  function refreshBarWidgets() {
+    if (!barWidgetsProc.running) barWidgetsProc.running = true
+  }
+  function applyBarWidgets(raw) {
+    var list = null
+    try { list = JSON.parse(raw) } catch (e) { list = null }
+    if (!Array.isArray(list) || list.length === 0) return
+    var ids = {}
+    var out = []
+    for (var i = 0; i < list.length; i++) {
+      var w = list[i]
+      if (!w || typeof w.id !== "string" || w.id === "") continue
+      ids[w.id] = true
+      if (w.interactive !== true) continue
+      if (isNativeBarWidget(w.id)) continue
+      var label = String(w.name || w.id)
+      out.push({ id: w.id, label: label, category: String(w.category || ""), glyph: barWidgetGlyph(w.id, label) })
+    }
+    root.barWidgetIds = ids
+    root.barWidgets = out
+  }
+  readonly property int barWidgetRowHeight: {
+    if (barWidgets.length === 0) return 0
+    var rows = Math.ceil(barWidgets.length / 12)
+    return 6 + rows * 26 + (rows - 1) * 8
+  }
   Timer { id: panelFold; interval: 600; onTriggered: root.hovered = false }
   onPanelOpenChanged: if (panelOpen && panelFold.running) { panelFold.stop(); hovered = false }
   function openPanel(id) {
-    if (!hasBarEntry(id)) return
+    if (!hasAccessibleBarWidget(id)) return
     panelFold.restart()
-    Quickshell.execDetached(["omarchy-shell", "shell", "summon", id])
+    Quickshell.execDetached([root.barWidgetScript, "open", String(id)])
   }
   function toggleSettingsMenu(section) {
     if (section !== "battery" && section !== "wifi" && section !== "bluetooth") return
@@ -2668,6 +2756,8 @@ Item {
       if (id === "") continue
       for (var j = 0; j < panelCatalog.length; j++)
         if (sameWidget(id, panelCatalog[j].id)) return true
+      for (var k = 0; k < barWidgets.length; k++)
+        if (sameWidget(id, barWidgets[k].id)) return true
     }
     return false
   }
@@ -2735,7 +2825,7 @@ Item {
     if (takeover === "workspace" || takeover === "caps") return 44
     if (settingsMenuOpen) return maxCardH
     if (expanded) return page === 0 ? (hasMedia ? 188 : 140)
-      : (page === 1 ? ((root.source !== null ? 168 : 140) + (root.trayRowVisible ? 36 : 0))
+      : (page === 1 ? ((root.source !== null ? 168 : 140) + (root.trayRowVisible ? 36 : 0) + root.barWidgetRowHeight)
       : (page === 2 ? 184 : maxCardH))
     return compactH
   }
@@ -3635,6 +3725,26 @@ Item {
                 box: 26
                 glyph: modelData.glyph
                 tip: modelData.label + " panel"
+                onHit: root.openPanel(modelData.id)
+              }
+            }
+          }
+
+          // Other bar widgets. These are discovered from the live bar layout,
+          // so a third-party plugin gets a chip without the Island knowing
+          // about it in advance. Wrapping keeps a crowded bar inside the card.
+          Flow {
+            width: parent.width
+            spacing: 8
+            visible: root.barWidgets.length > 0
+            height: visible ? implicitHeight : 0
+            Repeater {
+              model: root.barWidgets
+              delegate: RoundChip {
+                required property var modelData
+                box: 26
+                glyph: modelData.glyph
+                tip: modelData.label + (modelData.category !== "" ? " · " + modelData.category : "")
                 onHit: root.openPanel(modelData.id)
               }
             }
