@@ -71,14 +71,14 @@ a fresh screenshot, media and a hovering cursor.
 
 ## Hidden menus
 
-Hover the Island and click a shortcut in the top-right corner of the first
-card: battery, Wi-Fi, Bluetooth, Weather, World clock or AI usage. Each icon
-opens its own section. Battery shows details and power profiles; Wi-Fi lists
-nearby networks; Bluetooth lists devices; Weather shows current conditions and
-forecast; World clock lists local and configured zones; AI usage lists provider
-records. The controls card keeps only the output, microphone and display
-sliders, so those controls are not repeated there. Long lists scroll with the
-wheel. Right-click a Wi-Fi or Bluetooth row,
+Hover the Island. Battery, Wi-Fi and Bluetooth shortcuts sit in the top-right
+corner; Weather, World clock and AI usage sit in the first-card footer. Each
+icon opens its own section, with one entry point per menu. Battery shows details
+and power profiles; Wi-Fi lists nearby networks; Bluetooth lists devices;
+Weather shows current conditions and forecast; World clock lists local and
+configured zones; AI usage lists provider records. The controls card keeps only
+the output, microphone and display sliders, so those controls are not repeated
+there. Long lists scroll with the wheel. Right-click a Wi-Fi or Bluetooth row,
 or click its trailing dots, for more: connect or disconnect, forget a saved
 network or paired device, trust or untrust a Bluetooth device, and, when the
 stock panel's widget is on the bar, jump to that panel. Clicking a new secured

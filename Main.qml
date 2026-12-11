@@ -2099,7 +2099,8 @@ Item {
   readonly property var panelControls: panelCatalog.filter(function(c) { return hasBarEntry(c.id) })
   readonly property var footerPanels: panelCatalog.filter(function(c) {
     return c.id !== "omarchy.network" && c.id !== "omarchy.bluetooth"
-      && c.id !== "omarchy.audio" && c.id !== "omarchy.monitor" && hasBarEntry(c.id)
+      && c.id !== "omarchy.audio" && c.id !== "omarchy.monitor"
+      && c.id !== "omarchy.agents" && hasBarEntry(c.id)
   })
 
   // ---- Extra bar widgets: anything else living on the bar gets a chip here,
@@ -2112,7 +2113,7 @@ Item {
     "omarchy.indicators", "omarchy.spacer", "omarchy.active-window",
     "omarchy.microphone", "omarchy.network", "omarchy.bluetooth",
     "omarchy.audio", "omarchy.agents", "omarchy.power", "omarchy.monitor",
-    "crmne.lyrics"
+    "omarchy.weather", "omarchy.elsewhen", "crmne.lyrics"
   ]
   readonly property var barWidgetGlyphs: ({
     "omarchy.weather": "󰖐",
@@ -5180,13 +5181,13 @@ Item {
           }
         }
 
-        // Shortcuts are part of the island surface, not the bar: all six
-        // menus sit in the card's top-right corner.
+        // Shortcuts are part of the island surface, not the bar: battery,
+        // Wi-Fi and Bluetooth sit in the card's top-right corner.
         Row {
           id: settingsShortcutButtons
           x: parent.width - width - 16
           y: 14
-          width: 194; height: 24
+          width: 110; height: 24
           spacing: 4
           z: 10
           visible: root.takeover === "" && root.expanded && !root.settingsMenuOpen && !root.trayMenuOpen && !root.launcherOpen && root.page === 0
@@ -5228,27 +5229,6 @@ Item {
             ink: root.btAdapter && root.btAdapter.enabled ? root.fg : root.dim
             tip: "Bluetooth settings"
             onHit: root.toggleSettingsMenu("bluetooth")
-          }
-          RoundChip {
-            box: 24
-            glyph: root.weatherReport ? root.weatherReport.glyph : "󰖐"
-            tip: strings.t("weather.title")
-            onHit: root.toggleSettingsMenu("weather")
-          }
-          RoundChip {
-            box: 24
-            glyph: "󰥔"
-            tip: strings.t("clocks.title")
-            onHit: root.toggleSettingsMenu("clocks")
-          }
-          RoundChip {
-            box: 24
-            glyph: "󱚣"
-            ink: root.agentsAlert ? root.urgent : root.fg
-            active: root.agentsAlert
-            activeFill: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.22)
-            tip: strings.t("agents.title")
-            onHit: root.toggleSettingsMenu("agents")
           }
         }
 
