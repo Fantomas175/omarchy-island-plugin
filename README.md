@@ -52,7 +52,9 @@ a fresh screenshot, media and a hovering cursor.
 - The controls card also mirrors the bar's widgets. Third-party plugins that
   live on the bar get a chip that opens the same panel or popup the bar widget
   opens, so replacing the bar does not strand them; the stock weather,
-  world-clock and Shure MV7+ widgets get one too.
+  world-clock and Shure MV7+ widgets get one too. Weather, the world clock and
+  AI usage are also drawn natively inside the Island, so their chips and footer
+  buttons open in-island menus instead of another window.
 - A full launcher in the pill: Super+Space turns the Island into a search
   field for applications, Omarchy commands, files and folders, and the web.
   Results are keyboard-navigable (arrows, Tab, Enter, Escape) and launch apps,
@@ -69,12 +71,14 @@ a fresh screenshot, media and a hovering cursor.
 
 ## Hidden menus
 
-Hover the Island and click the battery, Wi-Fi or Bluetooth shortcut in the
-top-right corner of the first card. Each icon opens its own section of the
-card: battery details and power profiles, the nearby Wi-Fi network list, or the
-Bluetooth device list. The controls card keeps only the output, microphone and
-display sliders, so those three controls are not repeated there. Long network
-and device lists scroll with the wheel. Right-click a Wi-Fi or Bluetooth row,
+Hover the Island. Battery, Wi-Fi and Bluetooth shortcuts sit in the top-right
+corner; Weather, World clock and AI usage sit in the first-card footer. Each
+icon opens its own section, with one entry point per menu. Battery shows details
+and power profiles; Wi-Fi lists nearby networks; Bluetooth lists devices;
+Weather shows current conditions and forecast; World clock lists local and
+configured zones; AI usage lists provider records. The controls card keeps only
+the output, microphone and display sliders, so those controls are not repeated
+there. Long lists scroll with the wheel. Right-click a Wi-Fi or Bluetooth row,
 or click its trailing dots, for more: connect or disconnect, forget a saved
 network or paired device, trust or untrust a Bluetooth device, and, when the
 stock panel's widget is on the bar, jump to that panel. Clicking a new secured
@@ -86,6 +90,45 @@ pointer off the card to fold it, or press Escape, the close button, or the same
 shortcut. The stock power, network and Bluetooth bar widgets are not needed for
 these controls. Notification history remains owned by Omarchy's notification
 service.
+
+## Weather, world clock and AI usage
+
+The first card's footer is the only place with weather, world-clock and
+AI-usage shortcuts. Clicking any of them opens that menu inside the Island;
+weather temperature is shown when enabled, and the AI glyph turns urgent when
+any agent is at 90% of a limit. The three menus share the
+battery/Wi‑Fi/Bluetooth header styling; world-clock and AI-usage lists scroll
+when they outgrow the card.
+
+- **Weather** reads `https://wttr.in/<place>?format=j1` through the bounded fetcher:
+  current conditions, location, feels-like/humidity/wind/rain, today and the
+  next two days. A place pinned in Omarchy's
+  `~/.local/state/omarchy/settings/weather.json` (coordinates or name) is used
+  instead of IP lookup, with Omarchy's units and country. It is fetched when
+  the menu opens and every 30 minutes while `weather` is on. With `weather`
+  off, no request is made until you open the menu; the temperature stays out of
+  the pill.
+- **World clock** shows local time first, then every configured `clocks` zone
+  with its time, day/night mark and distance from home. With no `clocks`
+  configured, it follows the Elsewhen widget already on the bar, so the menu is
+  useful without duplicating the same cities in two places.
+- **AI usage** reads the records Omarchy's own agents collector writes to
+  `${XDG_STATE_HOME:-~/.local/state}/omarchy/agents/usage/`. Each provider shows today's tokens,
+  its worst rate-limit meter and reset, or its prepaid balance/spend. It never
+  starts a collector of its own.
+
+Moving from one of these menus (or battery/Wi‑Fi/Bluetooth) to another uses the
+same 350ms hand-off as the rest of the Island: the card folds back to the
+compact pill, then opens the new menu.
+
+The IPC routes are `menu weather`, `menu clocks` and `menu agents`, so they can
+be bound like the other menus:
+
+```lua
+o.bind("SUPER + SHIFT + W", "Weather", "omarchy-shell io.github.kushalmeghani1644.island menu weather")
+o.bind("SUPER + SHIFT + T", "World clock", "omarchy-shell io.github.kushalmeghani1644.island menu clocks")
+o.bind("SUPER + SHIFT + A", "AI usage", "omarchy-shell io.github.kushalmeghani1644.island menu agents")
+```
 
 ## System tray
 
@@ -250,13 +293,13 @@ The plugin reads its own entry in `~/.config/omarchy/shell.json` and follows edi
 | `opacity` | `0.7` | Pill background opacity, 0.3 to 1. Also adjustable with the Opacity slider on the pill's second card (hover the pill and swipe or click the page dots); the slider saves here. |
 | `autoHide` | `true` | Tuck the pill up into the top edge when idle, leaving a 3px sliver, so it does not cover app content. It comes back on its own for a hover on the sliver, any takeover, an empty desktop (the home page has no windows to cover), a new screenshot in `~/Pictures/Screenshots` (or `OMARCHY_SCREENSHOT_DIR`), media starting and track changes. It stays down while you are using it: a panel opened from the controls card holds it open, and a lost hover gets a 700ms grace before the tuck. Set to `false` to keep the pill always visible. |
 | `lyrics` | `true` | Live lyrics on a fourth card, highlighted in time with the track; tap a line to seek. On unless set to `false`. Looks each track up on `https://lrclib.net` once while it plays, using the player's track metadata. |
-| `weather` | `false` | Show the current temperature. Fetches `https://wttr.in/?format=%t` every 30 minutes; your IP is visible to that service. |
-| `clocks` | `[]` | Up to 3 world clocks. `tz` is an IANA timezone name. |
+| `weather` | `false` | Show the current temperature in the pill. The Weather menu is always available and fetches `https://wttr.in/<place>?format=j1` on open; `<place>` is empty for IP lookup. With this on it also refreshes every 30 minutes. Your IP is visible to that service. |
+| `clocks` | `[]` | Up to 3 world clocks. `tz` is an IANA timezone name. With none configured, the World clock menu follows the Elsewhen widget on the bar. |
 
 ## Dependencies
 
 OmaIsland relies on the tools that ship with Omarchy: `omarchy` /
-`omarchy-shell`, `wpctl` (PipeWire), `pactl`, `fuser`, `powerprofilesctl`, and
+`omarchy-shell`, `wpctl` (PipeWire), `pactl`, `fuser`, `powerprofilesctl`, `jq`, and
 the `omarchy-network-wifi`, `omarchy-bluetooth`, `omarchy-brightness-display`,
 `omarchy-capture-screenrecording`, `omarchy-reminder` and `omarchy-toggle`
 helpers. It uses Quickshell's Qt 6 QML modules for media, networking, Bluetooth,
@@ -269,10 +312,12 @@ packages, binaries or services are installed.
 
 Live lyrics are on by default, so while a track plays its metadata (title and
 artist) is sent to `https://lrclib.net` for the first lookup; set
-`"lyrics": false` to keep it local. Weather is off until `weather` is `true`
-and hits `https://wttr.in`. The status script runs local
-commands only (`pactl`, `fuser`, `omarchy ...`) to read mic, camera, recording,
-reminder and toggle state. Battery history is read from Omarchy's local
+`"lyrics": false` to keep it local. Weather hits `https://wttr.in` when its
+menu is opened, and every 30 minutes only while `weather` is `true`; its
+temperature stays out of the pill otherwise. AI usage reads local records from
+`${XDG_STATE_HOME:-~/.local/state}/omarchy/agents/usage/` and never contacts a
+provider itself. The status script runs local commands only (`pactl`, `fuser`,
+`omarchy ...`) to read mic, camera, recording, reminder and toggle state. Battery history is read from Omarchy's local
 `~/.local/state/omarchy/battery/usage.json` file. Launcher file search runs
 locally and reads only path names; a web search or typed address opens in your
 default browser, so the query or address goes to DuckDuckGo (or the site you
@@ -283,7 +328,7 @@ typed). Omarchy command suggestions come from the local
 
 ```sh
 omarchy plugin validate .
-/usr/lib/qt6/bin/qmllint -I /usr/share/omarchy/shell Main.qml BatteryModel.js LauncherModel.js
+/usr/lib/qt6/bin/qmllint -I /usr/share/omarchy/shell Main.qml BatteryModel.js IslandMenus.js LauncherModel.js
 node --test tests/
 ```
 

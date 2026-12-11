@@ -86,5 +86,35 @@
   "bluetooth.forget": "Forget device",
   "bluetooth.trust": "Trust device",
   "bluetooth.untrust": "Untrust device",
-  "bluetooth.settings": "Bluetooth settings"
+  "bluetooth.settings": "Bluetooth settings",
+  "weather.title": "Weather",
+  "weather.local": "Local weather",
+  "weather.feels": "Feels like",
+  "weather.humidity": "Humidity",
+  "weather.wind": "Wind",
+  "weather.rain": "Rain",
+  "weather.forecast": "Forecast",
+  "weather.updating": "Updating weather…",
+  "weather.unavailable": "Weather unavailable",
+  "clocks.title": "World clock",
+  "clocks.cities": "Cities",
+  "clocks.local": "Local",
+  "clocks.empty": "Add cities to `clocks` in shell.json to see them here.",
+  "clocks.count": {
+    "one": "%1 city",
+    "other": "%1 cities"
+  },
+  "agents.title": "AI usage",
+  "agents.header": "Agents",
+  "agents.today": "today",
+  "agents.empty": "No AI usage recorded yet.",
+  "agents.reading": "Reading usage…",
+  "agents.noLimits": "No limits reported",
+  "agents.left": "left",
+  "agents.count": {
+    "one": "%1 agent",
+    "other": "%1 agents"
+  },
+  "menu.refresh": "Refresh",
+  "agents.nearLimit": "near limit"
 }
