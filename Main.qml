@@ -4892,7 +4892,7 @@ Item {
                       visible: modelData.limits.length === 0 && modelData.balanceText === ""
                         && modelData.spendText !== ""
                       text: modelData.spendText
-                      color: root.fg; font.pixelSize: 9
+                      color: root.fg; font.pixelSize: 10
                     }
                   }
                 }
