@@ -743,9 +743,6 @@ Item {
     ? strings.tn("agents.count", agentRows.length).arg(agentRows.length) + " · "
       + IslandMenus.formatTokens(IslandMenus.totalToday(agentRows)) + " " + strings.t("agents.today")
     : (agentsLoading ? strings.t("agents.reading") : strings.t("agents.empty"))
-  readonly property bool showWeatherCompact: weatherEnabled && weatherReport !== null
-  readonly property bool showClockCompact: clockZones.length > 0
-  readonly property bool showAgentsCompact: agentRows.length > 0
   readonly property var statusItems: [
     { kind: "dnd", label: "Silence notifications", glyph: "󰂛", on: stDnd, urgent: false },
     { kind: "night", label: "Night light", glyph: "󰔎", on: stNight, urgent: false },
@@ -2952,7 +2949,6 @@ Item {
 
   // ---- Geometry. A floating capsule that grows downward when it has news.
   readonly property real compactW: (hasMedia ? 222 : 132) + activeCount * 20
-    + (showWeatherCompact ? 22 : 0) + (showClockCompact ? 22 : 0) + (showAgentsCompact ? 22 : 0)
   readonly property real compactH: 32
   readonly property real topGap: 4
   readonly property real maxCardW: 460
@@ -3443,32 +3439,6 @@ Item {
             text: root.hasMedia ? root.player.trackTitle : ""
             elide: Text.ElideRight
             anchors.verticalCenter: parent.verticalCenter
-          }
-          RoundChip {
-            visible: root.showWeatherCompact
-            box: 18; glyphSize: 11
-            glyph: root.weatherReport ? root.weatherReport.glyph : "󰖐"
-            tip: root.weatherReport
-              ? root.weatherReport.temp + " · " + root.weatherReport.condition + " · " + strings.t("weather.title")
-              : strings.t("weather.title")
-            onHit: root.toggleSettingsMenu("weather")
-          }
-          RoundChip {
-            visible: root.showClockCompact
-            box: 18; glyphSize: 11
-            glyph: "󰥔"
-            tip: strings.t("clocks.title")
-            onHit: root.toggleSettingsMenu("clocks")
-          }
-          RoundChip {
-            visible: root.showAgentsCompact
-            box: 18; glyphSize: 11
-            glyph: "󱚣"
-            ink: root.agentsAlert ? root.urgent : root.fg
-            active: root.agentsAlert
-            activeFill: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.22)
-            tip: strings.t("agents.title") + (root.agentsAlert ? " · " + strings.t("agents.nearLimit") : "")
-            onHit: root.toggleSettingsMenu("agents")
           }
           Repeater {
             model: root.privacyItems.filter(function(i) { return i.on })

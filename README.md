@@ -93,12 +93,12 @@ service.
 
 ## Weather, world clock and AI usage
 
-The first card's footer carries weather, world-clock and AI-usage shortcuts.
-Clicking any of them opens that menu inside the Island; weather temperature is
-shown when enabled, weather and world-clock chips also appear on the idle pill
-once they have something to show, and the AI glyph turns urgent when any agent
-is at 90% of a limit. The three menus share the battery/Wi‑Fi/Bluetooth header
-styling; world-clock and AI-usage lists scroll when they outgrow the card.
+The first card's footer is the only place with weather, world-clock and
+AI-usage shortcuts. Clicking any of them opens that menu inside the Island;
+weather temperature is shown when enabled, and the AI glyph turns urgent when
+any agent is at 90% of a limit. The three menus share the
+battery/Wi‑Fi/Bluetooth header styling; world-clock and AI-usage lists scroll
+when they outgrow the card.
 
 - **Weather** reads `https://wttr.in/<place>?format=j1` through the bounded fetcher:
   current conditions, location, feels-like/humidity/wind/rain, today and the
