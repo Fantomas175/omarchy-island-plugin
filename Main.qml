@@ -683,7 +683,6 @@ Item {
   // widget already on the bar so the menu is never empty for no reason.
   readonly property var clockZones: configuredClockZones.length > 0 ? configuredClockZones : barClockZones
   readonly property var clockLabels: clockZones.map(function(c) { return String(c.label || c.tz.split("/").pop()) })
-  readonly property var cityNames: clockLabels.map(function(label) { return label.slice(0, 5) })
   readonly property bool weatherEnabled: !!(settings && settings.weather === true)
   readonly property string weatherMeasurementLocale:
     Quickshell.env("LC_ALL") || Quickshell.env("LC_MEASUREMENT") || Quickshell.env("LANG") || Qt.locale().name
@@ -2112,7 +2111,8 @@ Item {
     "omarchy.clock", "omarchy.workspaces", "omarchy.menu", "omarchy.tray",
     "omarchy.indicators", "omarchy.spacer", "omarchy.active-window",
     "omarchy.microphone", "omarchy.network", "omarchy.bluetooth",
-    "omarchy.audio", "omarchy.agents", "omarchy.power", "omarchy.monitor"
+    "omarchy.audio", "omarchy.agents", "omarchy.power", "omarchy.monitor",
+    "crmne.lyrics"
   ]
   readonly property var barWidgetGlyphs: ({
     "omarchy.weather": "󰖐",
@@ -3864,7 +3864,7 @@ Item {
           }
         }
 
-        // Footer: status toggles on the left, weather and world clocks right.
+        // Footer: status toggles on the left, menu shortcuts on the right.
         Item {
           anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 18; rightMargin: 18; bottomMargin: 20 }
           height: 26
@@ -3904,17 +3904,6 @@ Item {
             T {
               visible: root.weatherEnabled && root.weather !== ""
               text: root.weather
-              font.pixelSize: 10
-              anchors.verticalCenter: parent.verticalCenter
-            }
-            T {
-              visible: root.clocks.length > 0
-              text: {
-                var parts = []
-                for (var i = 0; i < root.clocks.length && i < root.cityNames.length && i < 3; i++)
-                  parts.push(root.cityNames[i] + " " + root.clocks[i])
-                return parts.join("   ")
-              }
               font.pixelSize: 10
               anchors.verticalCenter: parent.verticalCenter
             }
@@ -4610,10 +4599,10 @@ Item {
             opacity: root.settingsFocus === "weather" ? 1 : 0
             visible: opacity > 0.01
             x: 18; y: 54; width: parent.width - 36
-            spacing: 8
+            spacing: 12
 
             Row {
-              width: parent.width; height: 60; spacing: 12
+              width: parent.width; height: 56; spacing: 12
               G {
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.weatherReport ? root.weatherReport.glyph : "󰖐"
@@ -4645,7 +4634,7 @@ Item {
             }
 
             Row {
-              width: parent.width; height: 30; spacing: 8
+              width: parent.width; height: 28; spacing: 8
               Repeater {
                 model: root.weatherDetails
                 delegate: Column {
@@ -4672,7 +4661,7 @@ Item {
             }
 
             Row {
-              width: parent.width; height: 48; spacing: 8
+              width: parent.width; height: 46; spacing: 8
               Repeater {
                 model: root.weatherDays
                 delegate: Column {
@@ -4808,18 +4797,18 @@ Item {
             opacity: root.settingsFocus === "agents" ? 1 : 0
             visible: opacity > 0.01
             x: 18; y: 54; width: parent.width - 36
-            spacing: 2
+            spacing: 3
 
             Item {
-              width: parent.width; height: 16
+              width: parent.width; height: 18
               T {
                 anchors.verticalCenter: parent.verticalCenter
-                text: strings.t("agents.header").toUpperCase(); font.pixelSize: 9
+                text: strings.t("agents.header").toUpperCase(); font.pixelSize: 10
               }
               T {
                 anchors { right: parent.right; verticalCenter: parent.verticalCenter }
                 text: IslandMenus.formatTokens(IslandMenus.totalToday(root.agentRows)) + " " + strings.t("agents.today")
-                font.pixelSize: 9
+                font.pixelSize: 10
               }
             }
 
@@ -4841,29 +4830,29 @@ Item {
                   model: root.agentRows
                   delegate: Item {
                     required property var modelData
-                    width: parent.width; height: modelData.limits.length > 0 ? 56 : 44
+                    width: parent.width; height: modelData.limits.length > 0 ? 60 : 48
                     T {
                       anchors { left: parent.left; top: parent.top }
                       width: parent.width - 100
                       text: modelData.name
                       elide: Text.ElideRight
-                      color: root.fg; font.pixelSize: 11; font.bold: true
+                      color: root.fg; font.pixelSize: 12; font.bold: true
                     }
                     T {
                       anchors { right: parent.right; top: parent.top }
                       text: modelData.todayText
-                      color: root.fg; font.pixelSize: 9
+                      color: root.fg; font.pixelSize: 10
                     }
                     T {
-                      anchors { left: parent.left; top: parent.top; topMargin: 17 }
+                      anchors { left: parent.left; top: parent.top; topMargin: 18 }
                       width: parent.width - 100
                       text: modelData.status !== "" ? modelData.status
                         : (modelData.tier !== "" ? modelData.tier : strings.t("agents.noLimits"))
                       elide: Text.ElideRight
-                      font.pixelSize: 8
+                      font.pixelSize: 9
                     }
                     Column {
-                      anchors { right: parent.right; top: parent.top; topMargin: 17 }
+                      anchors { right: parent.right; top: parent.top; topMargin: 19 }
                       width: 92
                       spacing: 2
                       visible: modelData.limits.length > 0
@@ -4873,7 +4862,7 @@ Item {
                         text: modelData.limitLabel + " "
                           + Math.round(modelData.limitPercent * 100) + "%"
                         color: modelData.limitPercent >= 0.9 ? root.urgent : root.dim
-                        font.pixelSize: 8
+                        font.pixelSize: 9
                       }
                       Rectangle {
                         width: parent.width; height: 4; radius: 2; color: root.chip
@@ -4888,18 +4877,18 @@ Item {
                         horizontalAlignment: Text.AlignRight
                         visible: IslandMenus.formatResetAt(modelData.limitResetAt, clock.date.getTime()) !== ""
                         text: IslandMenus.formatResetAt(modelData.limitResetAt, clock.date.getTime())
-                        font.pixelSize: 8
+                        font.pixelSize: 9
                         elide: Text.ElideRight
                       }
                     }
                     T {
-                      anchors { right: parent.right; top: parent.top; topMargin: 18 }
+                      anchors { right: parent.right; top: parent.top; topMargin: 19 }
                       visible: modelData.limits.length === 0 && modelData.balanceText !== ""
                       text: modelData.balanceText + " " + strings.t("agents.left")
-                      color: root.fg; font.pixelSize: 9
+                      color: root.fg; font.pixelSize: 10
                     }
                     T {
-                      anchors { right: parent.right; top: parent.top; topMargin: 18 }
+                      anchors { right: parent.right; top: parent.top; topMargin: 19 }
                       visible: modelData.limits.length === 0 && modelData.balanceText === ""
                         && modelData.spendText !== ""
                       text: modelData.spendText
