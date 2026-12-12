@@ -435,7 +435,7 @@ Item {
   readonly property int terminalCellH: 17
   readonly property real terminalBodyWidth: terminalWidth - 2 * terminalMargin
   readonly property real terminalBodyHeight: terminalHeight - terminalHeaderHeight - terminalMargin
-  readonly property string terminalRunner: Qt.resolvedUrl("quick-terminal/run.sh").toString().replace("file://", "")
+  readonly property string terminalRunner: decodeURIComponent(Qt.resolvedUrl("quick-terminal/run.sh").toString().replace("file://", ""))
   readonly property bool expanded: !menuSwitching && (hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen || wifiPromptOpen || launcherOpen || terminalOpen)
   Timer { id: forcedTimer; interval: 30000; onTriggered: root.forcedOpen = false }
   Timer {
@@ -1792,7 +1792,7 @@ Item {
     root.endTakeover(); root.peek = false; peekTimer.stop(); leaveTimer.stop()
     terminalOpen = true; terminalError = ""; terminalCursor = null; root.forcedOpen = true
     if (!terminalProc.running) terminalProc.running = true
-    Qt.callLater(function() { if (terminalOpen) terminalResize() })
+    Qt.callLater(function() { if (terminalOpen) terminalSend({ type: "show" }); if (terminalOpen) terminalResize() })
     Qt.callLater(function() { if (terminalOpen) terminalFocus.forceActiveFocus() })
   }
   function closeTerminal() {

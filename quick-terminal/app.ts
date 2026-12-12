@@ -28,7 +28,7 @@ function stripAnsi(value: string) {
   return value.replace(ANSI_OSC, "").replace(ANSI_CSI, "").replace(ANSI_OTHER, "").replace(/\u0000/g, "")
 }
 function normalizeOutput(value: string) { return stripAnsi(value).replace(/\r\n/g, "\n").replace(/\r/g, "\n") }
-function send(message: unknown) { process.stdout.write(JSON.stringify(message) + "\n") }
+function send(message: unknown): boolean { return process.stdout.write(JSON.stringify(message) + "\n") }
 function emitError(message: string) { send({ type: "error", message }) }
 
 let output = [
@@ -112,8 +112,21 @@ function pillTheme(palette: Record<string, string> = {}): Theme {
   }
 }
 
-function render() {
+let renderTimer: ReturnType<typeof setTimeout> | null = null
+let renderBackpressure = false
+let renderPending = false
+let renderHidden = false
+let lastFrameKey = ""
+
+function drainCopied() {
   if (!app) return
+  const copied = app.copied()
+  for (; copyCursor < copied.length; copyCursor++) if (!send({ type: "copy", text: copied[copyCursor] })) { renderBackpressure = true; renderPending = true }
+}
+
+function renderNow() {
+  if (!app || renderHidden) return
+  if (renderBackpressure) { renderPending = true; return }
   app.frame.redraw()
   app.settle()
   const rect = app.frame.rect
@@ -127,9 +140,21 @@ function render() {
   const cursor = app.frame.cursor
   const status = foreground ? "running" : background.size > 0 ? `background ${background.size}`
     : lastExitCode === null ? "ready" : lastExitCode === 0 ? "done" : `exit ${lastExitCode}${lastSignal ? ` (${lastSignal})` : ""}`
-  send({ type: "frame", columns: rect.columns, rows: rect.rows, cells, cursor, status, running: foreground !== null, background: background.size, cwd: CWD })
-  const copied = app.copied()
-  for (; copyCursor < copied.length; copyCursor++) send({ type: "copy", text: copied[copyCursor] })
+  const frame = { type: "frame", columns: rect.columns, rows: rect.rows, cells, cursor, status, running: foreground !== null, background: background.size, cwd: CWD }
+  const key = JSON.stringify({ cells, cursor, status, running: frame.running, background: frame.background, columns: frame.columns, rows: frame.rows })
+  if (key !== lastFrameKey) {
+    lastFrameKey = key
+    if (!send(frame)) { renderBackpressure = true; renderPending = true }
+  }
+  drainCopied()
+}
+
+function render() {
+  if (!app) return
+  if (renderHidden) { drainCopied(); return }
+  if (renderTimer || renderBackpressure) { renderPending = true; return }
+  renderTimer = setTimeout(() => { renderTimer = null; renderNow() }, 33)
+  renderTimer.unref?.()
 }
 
 function view(frame: Frame) {
@@ -182,7 +207,7 @@ function runCommand(line: string, backgroundJob: boolean) {
     if (!backgroundJob) { lastExitCode = 1; lastSignal = null }
     render()
   })
-  proc.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+  proc.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
     if (procFinished) return
     procFinished = true
     const wasCancelled = cancelled.delete(proc)
@@ -267,12 +292,19 @@ process.stdin.on("data", (chunk: string) => {
         case "clear": clearOutput(); break
         case "kill": killAll(); render(); break
         case "quit": killAll(); process.exit(0); break
-        case "hide": break
+        case "hide":
+          renderHidden = true; renderPending = false
+          if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
+          break
+        case "show": renderHidden = false; render(); break
         default: emitError(`unknown message type: ${String(message.type || "")}`)
       }
     } catch (error) { emitError(error instanceof Error ? error.message : String(error)) }
   }
 })
+process.stdout.on("drain", () => { renderBackpressure = false; if (renderPending && !renderHidden) { renderPending = false; render() } })
+process.stdin.on("end", () => { killAll(); process.exit(0) })
+
 process.on("SIGHUP", () => { killAll(); process.exit(129) })
 process.on("SIGINT", () => { killAll(); process.exit(130) })
 process.on("SIGTERM", () => { killAll(); process.exit(143) })
