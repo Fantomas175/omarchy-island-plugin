@@ -128,8 +128,8 @@ renderer starts in the user’s home directory.
 Add to `~/.config/hypr/bindings.lua` and reload Hyprland:
 
 ```lua
-o.bind("SUPER + CTRL + T", "Quick terminal", "omarchy-shell io.github.kushalmeghani1644.island terminal")
-o.bind("SUPER + CTRL + SHIFT + T", "Kill quick terminal", "omarchy-shell io.github.kushalmeghani1644.island terminalKill")
+o.bind("SUPER + ALT + T", "Quick terminal", "omarchy-shell io.github.kushalmeghani1644.island terminal")
+o.bind("SUPER + ALT + SHIFT + T", "Kill quick terminal", "omarchy-shell io.github.kushalmeghani1644.island terminalKill")
 ```
 
 Other IPC routes are `terminalOpen`, `terminalClose`, `terminalCancel`,
