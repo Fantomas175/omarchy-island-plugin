@@ -69,6 +69,73 @@ a fresh screenshot, media and a hovering cursor.
   the real pointer position, so a layer-shell hover that goes stale after a
   click or a menu still folds on hover-out.
 
+## Quick terminal (`tui` prototype)
+
+A keyboard-driven `terminal` IPC command morphs the pill into a **quick-terminal
+scratchpad** rendered by [Vercel Labs `tui`](https://github.com/vercel-labs/tui).
+The outer pill keeps OmaIsland’s black surface, `fg` / `dim` / `accent`, rounded
+shape, spring resize, keyboard exclusion and auto-hide behavior; inside, a Bun
+sidecar renders `tui` cells, styled output, scrolling, mouse, input, history,
+copy/paste and `tui` keymaps. The quick-terminal view and generated `tui` app
+use a pill palette mapped from `fg`, `dim`, `accent`, `chip`, `urgent`, `green`
+and `orange`.
+
+The current backend runs **non-interactive `bash -lc` commands**, one command
+at a time, with output streaming back. It preserves output while hidden and
+supports a separate background-job mode. It is not a full PTY terminal emulator;
+interactive/full-screen programs such as `vim`, `htop`, `less`, or a raw shell
+session are not supported. ANSI styling from arbitrary shell commands is removed;
+`tui`-rendered content keeps its cell styling.
+
+### Shortcuts inside the pill
+
+- `Enter`: run command
+- `Ctrl+B`: start command in background
+- `Ctrl+C`: cancel current foreground command; clear input when idle
+- `Ctrl+Shift+C`: copy output
+- `Ctrl+V`: paste
+- `Ctrl+L`: clear output
+- `Up` / `Down`: command history
+- `Esc`: hide the pill terminal without killing processes
+
+### Lifecycle
+
+- **`terminal`**: toggle open / hide. Hiding leaves renderer output and tracked
+  processes alone.
+- **`terminalKill`**: hide, stop renderer, kill tracked foreground and
+  background processes started by this terminal. Other processes are untouched;
+  explicitly detached jobs outside the terminal’s process groups may survive.
+- **`terminalCancel`**: interrupt only current foreground work.
+- **`terminalClear`**: clear rendered output.
+- `Esc`, `close`, and hiding are not `kill`.
+
+### Bun setup
+
+Bun is used for the sidecar. `tui` requires Node.js 24+ when run under Node, but
+Bun does not require Node.
+
+```sh
+cd quick-terminal
+bun install
+```
+
+`OMAISLAND_BUN` can point to a specific Bun executable; otherwise `bun` is used.
+`OMAISLAND_TERMINAL_CWD` chooses the command working directory; otherwise the
+renderer starts in the user’s home directory.
+
+### Keyboard shortcut
+
+Add to `~/.config/hypr/bindings.lua` and reload Hyprland:
+
+```lua
+o.bind("SUPER + CTRL + T", "Quick terminal", "omarchy-shell io.github.kushalmeghani1644.island terminal")
+o.bind("SUPER + CTRL + SHIFT + T", "Kill quick terminal", "omarchy-shell io.github.kushalmeghani1644.island terminalKill")
+```
+
+Other IPC routes are `terminalOpen`, `terminalClose`, `terminalCancel`,
+`terminalClear`, and `terminalState`. Check conflicts in your existing Hyprland
+bindings before choosing a chord.
+
 ## Hidden menus
 
 Hover the Island. Battery, Wi-Fi and Bluetooth shortcuts sit in the top-right

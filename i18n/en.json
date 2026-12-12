@@ -116,5 +116,11 @@
     "other": "%1 agents"
   },
   "menu.refresh": "Refresh",
-  "agents.nearLimit": "near limit"
+  "agents.nearLimit": "near limit",
+  "terminal.title": "Quick terminal",
+  "terminal.close": "Close",
+  "terminal.copy": "Copy output · Ctrl+Shift+C",
+  "terminal.clear": "Clear output · Ctrl+L",
+  "terminal.cancel": "Cancel command · Ctrl+C",
+  "terminal.kill": "Kill terminal + processes"
 }

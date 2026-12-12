@@ -19,6 +19,7 @@ import "IslandMenus.js" as IslandMenus
 import "Lyrics.js" as Lyrics
 import "Settings.js" as Settings
 import "SystemModel.js" as SystemModel
+import "TerminalRender.js" as TerminalRender
 import "/usr/share/omarchy/shell/plugins/menu/MenuModel.js" as OmarchyMenuModel
 
 // OmaIsland: a Dynamic Island style pill. It idles as a clock, opens into
@@ -197,7 +198,7 @@ Item {
   readonly property color bodyColor: Qt.rgba(0, 0, 0, bodyOpacity)
   // The launcher is a working surface, so it keeps a readable backdrop even
   // when the pill itself is set fairly transparent.
-  readonly property color surfaceColor: launcherOpen ? Qt.rgba(0, 0, 0, Math.max(0.93, bodyOpacity)) : bodyColor
+  readonly property color surfaceColor: (launcherOpen || terminalOpen) ? Qt.rgba(0, 0, 0, Math.max(0.93, bodyOpacity)) : bodyColor
   readonly property color chip: Qt.rgba(fg.r, fg.g, fg.b, 0.12)
 
   // ---- Media
@@ -306,6 +307,43 @@ Item {
     stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.handleSearchLyrics(text) }
   }
 
+  Process {
+    id: terminalProc
+    command: [root.terminalRunner]
+    workingDirectory: root.homeDir
+    stdinEnabled: true
+    stdout: SplitParser { onRead: function(line) { root.handleTerminalMessage(line) } }
+    stderr: SplitParser { onRead: function(line) {
+      var message = String(line || "")
+      if (message === "") return
+      root.terminalError = message.slice(0, 500)
+      console.warn("OmaIsland terminal renderer:", message)
+    } }
+    onStarted: {
+      root.terminalProcReady = true
+      root.terminalError = ""
+      root.terminalSend({ type: "init", columns: root.terminalColumns, rows: root.terminalRows, palette: root.terminalPalette() })
+      Qt.callLater(function() { root.terminalResize() })
+      Qt.callLater(function() { root.terminalFlush() })
+    }
+    onExited: function(code, status) {
+      root.terminalProcReady = false; root.terminalRunning = false; root.terminalBackgroundCount = 0
+      root.terminalCursor = null; root.terminalStatus = root.terminalOpen ? "renderer stopped" : "hidden"
+      if (root.terminalOpen && code !== 0) root.terminalError = "Terminal renderer exited; reopen to retry."
+    }
+  }
+
+  Process {
+    id: clipboardProc
+    command: ["wl-paste", "-n"]
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.terminalSend({ type: "paste", text: text }) }
+  }
+
+  Component.onDestruction: {
+    if (terminalProc.running) terminalProc.running = false
+    if (clipboardProc.running) clipboardProc.running = false
+  }
+
   // ---- Takeover state. "" is idle; otherwise notif | volume | brightness |
   //      workspace | caps | charging | unplugged.
   property string takeover: ""
@@ -339,6 +377,18 @@ Item {
   property bool wifiPromptBusy: false
   property string wifiPromptError: ""
   property int page: 0
+  // Quick terminal: render a pill-sized `tui` app inside the same morphing surface.
+  property bool terminalOpen: false
+  property var terminalCells: []
+  property int terminalColumns: 80
+  property int terminalRows: 24
+  property var terminalCursor: null
+  property string terminalStatus: "ready"
+  property bool terminalRunning: false
+  property int terminalBackgroundCount: 0
+  property bool terminalProcReady: false
+  property var terminalPendingMessages: []
+  property string terminalError: ""
   // Launcher: the pill becomes a search field for apps, files, folders and
   // the web. Opened by Super+Space through the `launcher` IPC command.
   property bool launcherOpen: false
@@ -377,7 +427,16 @@ Item {
   property int launcherSearchSerial: 0
   readonly property real launcherWidth: root.launcherMenuView ? 520 : 640
   readonly property real launcherHeight: root.launcherMenuView ? 500 : 420
-  readonly property bool expanded: !menuSwitching && (hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen || wifiPromptOpen || launcherOpen)
+  readonly property real terminalWidth: 680
+  readonly property real terminalHeight: 430
+  readonly property real terminalHeaderHeight: 58
+  readonly property real terminalMargin: 12
+  readonly property int terminalCellW: 8
+  readonly property int terminalCellH: 17
+  readonly property real terminalBodyWidth: terminalWidth - 2 * terminalMargin
+  readonly property real terminalBodyHeight: terminalHeight - terminalHeaderHeight - terminalMargin
+  readonly property string terminalRunner: Qt.resolvedUrl("quick-terminal/run.sh").toString().replace("file://", "")
+  readonly property bool expanded: !menuSwitching && (hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen || wifiPromptOpen || launcherOpen || terminalOpen)
   Timer { id: forcedTimer; interval: 30000; onTriggered: root.forcedOpen = false }
   Timer {
     id: settingsMenuSwitchTimer
@@ -398,7 +457,7 @@ Item {
 
   function showTakeover(kind, icon, title, body, value, ms) {
     // Nothing takes the pill from under the cursor; the card already shows it.
-    if (hovered || forcedOpen || settingsMenuOpen || trayMenuOpen || launcherOpen) return
+    if (hovered || forcedOpen || settingsMenuOpen || trayMenuOpen || launcherOpen || terminalOpen) return
     takeover = kind; tIcon = icon; tTitle = title; tBody = body; tValue = value
     if (kind !== "notif") { tHasAction = false; keepToast = false }
     takeTimer.interval = ms
@@ -491,7 +550,7 @@ Item {
     var s = nStrings
     if (s[0] === "omarchy-action" || (s[2] === "" && s[3] === "")) return
     if (stDnd) return
-    if (hovered || forcedOpen || settingsMenuOpen || trayMenuOpen || launcherOpen) return
+    if (hovered || forcedOpen || settingsMenuOpen || trayMenuOpen || launcherOpen || terminalOpen) return
     tAppName = BatteryModel.notificationText(s[0], 128)
     tIcon = BatteryModel.safeIconName(s[1])
     notificationActions = BatteryModel.notificationActions(nActions)
@@ -1058,6 +1117,16 @@ Item {
     function launcher(): string {
       root.toggleLauncher()
       return root.launcherOpen ? "open" : "closed"
+    }
+    function terminal(): string { root.toggleTerminal(); return root.terminalOpen ? "open" : "closed" }
+    function terminalOpen(): string { root.openTerminal(); return "ok" }
+    function terminalClose(): string { root.closeTerminal(); return "ok" }
+    function terminalKill(): string { root.killTerminal(); return "ok" }
+    function terminalCancel(): string { root.cancelTerminal(); return "ok" }
+    function terminalClear(): string { root.clearTerminal(); return "ok" }
+    function terminalState(): string {
+      return JSON.stringify({ open: root.terminalOpen, running: root.terminalRunning, status: root.terminalStatus,
+        background: root.terminalBackgroundCount, error: root.terminalError, columns: root.terminalColumns, rows: root.terminalRows })
     }
     function search(query: string): string {
       root.openLauncher(String(query || ""))
@@ -1666,8 +1735,117 @@ Item {
     launcherMenuGuardProc.running = true
   }
 
+  // ---- Quick terminal -----------------------------------------------------
+  function terminalColorToHex(value) {
+    var raw = value && value.toString ? value.toString() : String(value || "")
+    return TerminalRender.colorToHex(raw)
+  }
+  function terminalPalette() {
+    var blendedChip = Qt.rgba(root.fg.r * 0.12, root.fg.g * 0.12, root.fg.b * 0.12, 1)
+    return {
+      fg: terminalColorToHex(root.fg), dim: terminalColorToHex(root.dim), accent: terminalColorToHex(root.accent),
+      chip: terminalColorToHex(blendedChip), bg: "#000000", success: terminalColorToHex(root.green),
+      urgent: terminalColorToHex(root.urgent), orange: terminalColorToHex(root.orange)
+    }
+  }
+  function terminalForeground(cell) { return TerminalRender.cellForeground(cell, root.fg, "#000000") }
+  function terminalBackground(cell) { return TerminalRender.cellBackground(cell, root.fg, "#000000") }
+  function terminalSend(message) {
+    var line = JSON.stringify(message)
+    if (!terminalProcReady || !terminalProc.running) {
+      var pending = terminalPendingMessages.slice(); pending.push(line); terminalPendingMessages = pending.slice(-100); return
+    }
+    terminalProc.write(line + "\n")
+  }
+  function terminalFlush() {
+    if (!terminalProcReady || !terminalProc.running || terminalPendingMessages.length === 0) return
+    var pending = terminalPendingMessages.slice(); terminalPendingMessages = []
+    for (var i = 0; i < pending.length; i++) terminalProc.write(pending[i] + "\n")
+  }
+  function terminalResize() {
+    var nextColumns = Math.max(20, Math.floor(terminalBodyWidth / terminalCellW))
+    var nextRows = Math.max(8, Math.floor(terminalBodyHeight / terminalCellH))
+    terminalColumns = nextColumns; terminalRows = nextRows
+    terminalSend({ type: "resize", columns: nextColumns, rows: nextRows })
+  }
+  function handleTerminalMessage(line) {
+    var message = null
+    try { message = JSON.parse(String(line || "")) } catch (e) { return }
+    if (!message || typeof message !== "object") return
+    if (message.type === "frame") {
+      terminalCells = Array.isArray(message.cells) ? message.cells : []
+      terminalColumns = Math.max(1, Number(message.columns) || 1); terminalRows = Math.max(1, Number(message.rows) || 1)
+      terminalCursor = message.cursor || null; terminalStatus = String(message.status || "ready")
+      terminalRunning = message.running === true; terminalBackgroundCount = Number(message.background) || 0
+      return
+    }
+    if (message.type === "copy") {
+      var copyText = String(message.text || ""); if (copyText !== "") Quickshell.execDetached(["wl-copy", "--", copyText]); return
+    }
+    if (message.type === "close") { closeTerminal(); return }
+    if (message.type === "error") { terminalError = String(message.message || "Terminal renderer error").slice(0, 500); return }
+  }
+  function openTerminal() {
+    if (terminalOpen) return
+    if (launcherOpen) closeLauncher(); if (settingsMenuOpen) closeSettingsMenu(); if (trayMenuOpen) closeTrayMenu(); if (wifiPromptOpen) closeWifiPrompt()
+    if (menuSwitching) { settingsMenuSwitchTimer.stop(); menuSwitching = false; pendingLyricsPage = false }
+    root.endTakeover(); root.peek = false; peekTimer.stop(); leaveTimer.stop()
+    terminalOpen = true; terminalError = ""; terminalCursor = null; root.forcedOpen = true
+    if (!terminalProc.running) terminalProc.running = true
+    Qt.callLater(function() { if (terminalOpen) terminalResize() })
+    Qt.callLater(function() { if (terminalOpen) terminalFocus.forceActiveFocus() })
+  }
+  function closeTerminal() {
+    if (!terminalOpen) return
+    terminalOpen = false; terminalCursor = null; if (forcedOpen) forcedOpen = false; terminalSend({ type: "hide" })
+  }
+  function toggleTerminal() { if (terminalOpen) closeTerminal(); else openTerminal() }
+  function killTerminal() {
+    terminalSend({ type: "kill" }); if (terminalProc.running) terminalProc.running = false
+    terminalProcReady = false; terminalPendingMessages = []; terminalCells = []; terminalCursor = null
+    terminalRunning = false; terminalBackgroundCount = 0; terminalStatus = "killed"; terminalOpen = false; if (forcedOpen) forcedOpen = false
+  }
+  function cancelTerminal() { terminalSend({ type: "cancel" }) }
+  function clearTerminal() { terminalSend({ type: "clear" }) }
+  function terminalPaste() { if (!clipboardProc.running) clipboardProc.running = true }
+  function terminalCopy() { terminalSend({ type: "press", shortcut: "ctrl+shift+c" }) }
+  function terminalShortcut(event) {
+    var key = event.key, name = ""
+    if (key === Qt.Key_Escape) name = "escape"
+    else if (key === Qt.Key_Return || key === Qt.Key_Enter) name = "enter"
+    else if (key === Qt.Key_Backspace) name = "backspace"; else if (key === Qt.Key_Delete) name = "delete"; else if (key === Qt.Key_Insert) name = "insert"
+    else if (key === Qt.Key_Tab) name = "tab"; else if (key === Qt.Key_Backtab) return "shift+tab"
+    else if (key === Qt.Key_Left) name = "left"; else if (key === Qt.Key_Right) name = "right"; else if (key === Qt.Key_Up) name = "up"; else if (key === Qt.Key_Down) name = "down"
+    else if (key === Qt.Key_Home) name = "home"; else if (key === Qt.Key_End) name = "end"; else if (key === Qt.Key_PageUp) name = "pageup"; else if (key === Qt.Key_PageDown) name = "pagedown"
+    else if (key === Qt.Key_Space) name = "space"
+    else if (key === Qt.Key_F1) name = "f1"; else if (key === Qt.Key_F2) name = "f2"; else if (key === Qt.Key_F3) name = "f3"; else if (key === Qt.Key_F4) name = "f4"
+    else if (key === Qt.Key_F5) name = "f5"; else if (key === Qt.Key_F6) name = "f6"; else if (key === Qt.Key_F7) name = "f7"; else if (key === Qt.Key_F8) name = "f8"
+    else if (key === Qt.Key_F9) name = "f9"; else if (key === Qt.Key_F10) name = "f10"; else if (key === Qt.Key_F11) name = "f11"; else if (key === Qt.Key_F12) name = "f12"
+    else if (key >= Qt.Key_A && key <= Qt.Key_Z) name = String.fromCharCode(key + 32); else if (key >= Qt.Key_0 && key <= Qt.Key_9) name = String.fromCharCode(key)
+    else if (event.text && event.text.length > 0) name = event.text; else return ""
+    var parts = []
+    if (event.modifiers & Qt.ControlModifier) parts.push("ctrl"); if (event.modifiers & Qt.AltModifier) parts.push("alt")
+    if (event.modifiers & Qt.ShiftModifier) parts.push("shift"); parts.push(name)
+    return parts.join("+")
+  }
+  function terminalKeyPressed(event) {
+    var key = event.key
+    if (key === Qt.Key_Shift || key === Qt.Key_Control || key === Qt.Key_Alt || key === Qt.Key_Meta) { event.accepted = true; return }
+    if (key === Qt.Key_Escape) { closeTerminal(); event.accepted = true; return }
+    var ctrl = (event.modifiers & Qt.ControlModifier) !== 0, shift = (event.modifiers & Qt.ShiftModifier) !== 0
+    if ((ctrl && key === Qt.Key_V) || (ctrl && shift && key === Qt.Key_V)) { terminalPaste(); event.accepted = true; return }
+    var printable = event.text && event.text.length > 0 && !(event.modifiers & Qt.ControlModifier) && !(event.modifiers & Qt.AltModifier) && !(event.modifiers & Qt.MetaModifier)
+      && key !== Qt.Key_Return && key !== Qt.Key_Enter && key !== Qt.Key_Tab && key !== Qt.Key_Backspace
+    if (printable) { terminalSend({ type: "type", text: event.text }); event.accepted = true; return }
+    var shortcut = terminalShortcut(event); if (shortcut !== "") { terminalSend({ type: "press", shortcut: shortcut }); event.accepted = true }
+  }
+  function terminalCellX(index) { return (index % terminalColumns) * terminalCellW }
+  function terminalCellY(index) { return Math.floor(index / terminalColumns) * terminalCellH }
+  function terminalCellText(cell) { return cell && cell.text ? String(cell.text) : "" }
+
   function openLauncher(query) {
     var q = typeof query === "string" ? query : ""
+    if (root.terminalOpen) root.closeTerminal()
     if (root.settingsMenuOpen) root.closeSettingsMenu()
     if (root.trayMenuOpen) root.closeTrayMenu()
     root.endTakeover()
@@ -2205,6 +2383,7 @@ Item {
   }
   function toggleSettingsMenu(section) {
     if (root.menuSections.indexOf(section) < 0) return
+    if (terminalOpen) closeTerminal()
     if (trayMenuOpen) closeTrayMenu()
     if (menuSwitching) {
       pendingLyricsPage = false
@@ -2253,6 +2432,7 @@ Item {
   }
   function openLyricsPage() {
     if (!lyricsEnabled) return "disabled"
+    if (terminalOpen) closeTerminal()
     if (trayMenuOpen) closeTrayMenu()
     endTakeover()
     if (settingsMenuOpen || menuSwitching) {
@@ -2481,6 +2661,7 @@ Item {
       return
     }
     if (!item.menu) return
+    if (terminalOpen) closeTerminal()
     if (settingsMenuOpen) closeSettingsMenu()
     resetTrayMenu()
     trayMenuOwner = item
@@ -3015,6 +3196,7 @@ Item {
 
   readonly property real targetW: {
     if (menuSwitching) return compactW
+    if (terminalOpen) return terminalWidth
     if (launcherOpen) return launcherWidth
     if (trayMenuOpen) return maxCardW
     if (takeover === "notif") return notificationActions.length > 1 ? 460
@@ -3028,6 +3210,7 @@ Item {
   }
   readonly property real targetH: {
     if (menuSwitching) return compactH
+    if (terminalOpen) return terminalHeight
     if (launcherOpen) return launcherHeight
     if (trayMenuOpen) {
       var rows = trayMenuRows()
@@ -3240,7 +3423,7 @@ Item {
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.layer: WlrLayer.Top
     WlrLayershell.namespace: "maestro-island"
-    WlrLayershell.keyboardFocus: (root.settingsMenuOpen || root.trayMenuOpen || root.wifiPromptOpen || root.launcherOpen) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: (root.settingsMenuOpen || root.trayMenuOpen || root.wifiPromptOpen || root.launcherOpen || root.terminalOpen) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     mask: Region { item: hitZone }
 
     // Escape returns from a menu to the card, or folds the card.
@@ -3249,7 +3432,8 @@ Item {
       anchors.fill: parent
       focus: (root.settingsMenuOpen || root.trayMenuOpen) && !root.wifiPromptOpen
       Keys.onEscapePressed: {
-        if (root.wifiPromptOpen) root.closeWifiPrompt()
+        if (root.terminalOpen) root.closeTerminal()
+        else if (root.wifiPromptOpen) root.closeWifiPrompt()
         else if (root.trayMenuOpen) {
           if (root.trayMenuDepth > 0) root.leaveTraySubmenu()
           else root.closeTrayMenu()
@@ -3262,9 +3446,9 @@ Item {
       id: hitZone
       // Not hovered: the pill plus the sliver above it. Hovered: one fixed
       // rectangle the tallest card fits in, so the cursor cannot outrun it.
-      readonly property bool wide: root.hovered || root.settingsMenuOpen || root.trayMenuOpen || root.forcedOpen || root.launcherOpen
-      readonly property real spanW: root.launcherOpen ? root.launcherWidth : root.maxCardW
-      readonly property real spanH: root.launcherOpen ? root.launcherHeight : root.maxCardH
+      readonly property bool wide: root.hovered || root.settingsMenuOpen || root.trayMenuOpen || root.forcedOpen || root.launcherOpen || root.terminalOpen
+      readonly property real spanW: root.terminalOpen ? root.terminalWidth : (root.launcherOpen ? root.launcherWidth : root.maxCardW)
+      readonly property real spanH: root.terminalOpen ? root.terminalHeight : (root.launcherOpen ? root.launcherHeight : root.maxCardH)
       x: wide ? (parent.width - spanW) / 2 - root.hoverMargin : pill.x
       y: 0
       width: wide ? spanW + 2 * root.hoverMargin : pill.width
@@ -3327,7 +3511,7 @@ Item {
         orientation: Qt.Horizontal
         onWheel: function(event) {
           gestureEnd.restart()
-          if (pill.swiped || root.takeover !== "" || root.settingsMenuOpen || root.trayMenuOpen || root.launcherOpen) return
+          if (pill.swiped || root.takeover !== "" || root.settingsMenuOpen || root.trayMenuOpen || root.launcherOpen || root.terminalOpen) return
           pill.hAcc += event.angleDelta.x
           if (Math.abs(pill.hAcc) >= 60) {
             root.page = pill.hAcc < 0 ? (root.page + 1) % root.pageCount
@@ -3343,7 +3527,7 @@ Item {
         onWheel: function(event) {
           var dy = event.angleDelta.y
           gestureEnd.restart()
-          if ((event.modifiers & Qt.ShiftModifier) && dy !== 0 && !pill.swiped && !root.settingsMenuOpen && !root.trayMenuOpen && !root.launcherOpen) {
+          if ((event.modifiers & Qt.ShiftModifier) && dy !== 0 && !pill.swiped && !root.settingsMenuOpen && !root.trayMenuOpen && !root.launcherOpen && !root.terminalOpen) {
             pill.hAcc += dy
             if (Math.abs(pill.hAcc) >= 60) {
               root.page = pill.hAcc < 0 ? (root.page + 1) % root.pageCount
@@ -3355,7 +3539,7 @@ Item {
           }
           pill.vAcc += dy
           while (Math.abs(pill.vAcc) >= 120) {
-            if (root.settingsMenuOpen || root.trayMenuOpen || root.launcherOpen) { pill.vAcc = 0; return }
+            if (root.settingsMenuOpen || root.trayMenuOpen || root.launcherOpen || root.terminalOpen) { pill.vAcc = 0; return }
             root.scrollVolume(pill.vAcc)
             pill.vAcc -= pill.vAcc > 0 ? 120 : -120
           }
@@ -3367,7 +3551,7 @@ Item {
         xAxis.enabled: true
         yAxis.enabled: false
         onTranslationChanged: {
-          if (!active || pill.dragged || !root.expanded || root.takeover !== "" || root.settingsMenuOpen || root.trayMenuOpen || root.launcherOpen
+          if (!active || pill.dragged || !root.expanded || root.takeover !== "" || root.settingsMenuOpen || root.trayMenuOpen || root.launcherOpen || root.terminalOpen
               || Math.abs(translation.x) < 40) return
           root.page = translation.x < 0 ? (root.page + 1) % root.pageCount
             : (root.page + root.pageCount - 1) % root.pageCount
@@ -3378,6 +3562,7 @@ Item {
       Timer { id: gestureEnd; interval: 220; onTriggered: { pill.swiped = false; pill.hAcc = 0; pill.vAcc = 0 } }
       TapHandler {
         acceptedButtons: Qt.MiddleButton
+        enabled: !root.terminalOpen
         onTapped: Quickshell.execDetached(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
       }
 
@@ -3395,7 +3580,7 @@ Item {
         id: view
         anchors.fill: parent
         readonly property bool idle: root.takeover === "" && !root.expanded
-        readonly property bool cardsHidden: root.settingsMenuOpen || root.trayMenuOpen || root.launcherOpen
+        readonly property bool cardsHidden: root.settingsMenuOpen || root.trayMenuOpen || root.launcherOpen || root.terminalOpen
         readonly property bool card0: root.takeover === "" && root.expanded && !cardsHidden && root.page === 0
         readonly property bool card1: root.takeover === "" && root.expanded && !cardsHidden && root.page === 1
         readonly property bool card2: root.takeover === "" && root.expanded && !cardsHidden && root.page === 2
@@ -5130,7 +5315,7 @@ Item {
         Row {
           anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 7 }
           spacing: 6
-          opacity: root.takeover === "" && root.expanded && !root.settingsMenuOpen && !root.trayMenuOpen && !root.launcherOpen ? 1 : 0
+          opacity: root.takeover === "" && root.expanded && !root.settingsMenuOpen && !root.trayMenuOpen && !root.launcherOpen && !root.terminalOpen ? 1 : 0
           visible: opacity > 0
           Behavior on opacity { NumberAnimation { duration: Style.duration(160) } }
           Repeater {
@@ -5160,7 +5345,7 @@ Item {
           width: 110; height: 24
           spacing: 4
           z: 10
-          visible: root.takeover === "" && root.expanded && !root.settingsMenuOpen && !root.trayMenuOpen && !root.launcherOpen && root.page === 0
+          visible: root.takeover === "" && root.expanded && !root.settingsMenuOpen && !root.trayMenuOpen && !root.launcherOpen && !root.terminalOpen && root.page === 0
           Rectangle {
             width: 54; height: 24; radius: 12; color: root.chip
             Row {
@@ -5199,6 +5384,116 @@ Item {
             ink: root.btAdapter && root.btAdapter.enabled ? root.fg : root.dim
             tip: "Bluetooth settings"
             onHit: root.toggleSettingsMenu("bluetooth")
+          }
+        }
+
+        // ================= Quick terminal: pill-sized `tui` renderer =================
+        Item {
+          id: terminalView
+          anchors.fill: parent
+          z: 25
+          opacity: root.terminalOpen ? 1 : 0
+          visible: opacity > 0.01
+          Behavior on opacity { NumberAnimation { duration: Style.duration(130); easing.type: Easing.OutCubic } }
+
+          FocusScope {
+            id: terminalFocus
+            anchors.fill: parent
+            focus: root.terminalOpen
+            Keys.onPressed: function(event) { root.terminalKeyPressed(event) }
+
+            Rectangle {
+              x: 0; y: 0; width: parent.width; height: root.terminalHeaderHeight
+              color: "transparent"
+
+              G {
+                anchors { left: parent.left; leftMargin: 18; verticalCenter: parent.verticalCenter }
+                text: ""; color: root.accent; font.pixelSize: 20
+              }
+              Column {
+                anchors { left: parent.left; leftMargin: 46; verticalCenter: parent.verticalCenter; right: terminalActions.left; rightMargin: 8 }
+                spacing: 1
+                T { text: strings.t("terminal.title"); color: root.fg; font.pixelSize: 13; font.bold: true }
+                T {
+                  width: parent.width
+                  text: root.terminalError !== "" ? root.terminalError : (root.terminalStatus + (root.terminalBackgroundCount > 0 ? " · " + root.terminalBackgroundCount + " background" : ""))
+                  color: root.terminalError !== "" ? root.urgent : root.dim
+                  font.pixelSize: 9; elide: Text.ElideRight
+                }
+              }
+              Row {
+                id: terminalActions
+                anchors { right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter }
+                spacing: 4
+                IconBtn { box: 26; glyph: "󰆏"; ink: root.dim; tip: strings.t("terminal.copy"); onHit: root.terminalCopy() }
+                IconBtn { box: 26; glyph: "󰅖"; ink: root.dim; tip: strings.t("terminal.clear"); onHit: root.clearTerminal() }
+                IconBtn { visible: root.terminalRunning; box: 26; glyph: "󰜺"; ink: root.orange; tip: strings.t("terminal.cancel"); onHit: root.cancelTerminal() }
+                IconBtn { box: 26; glyph: "󰆴"; ink: root.dim; tip: strings.t("terminal.kill"); onHit: root.killTerminal() }
+                Rectangle {
+                  width: 36; height: 20; radius: 10; color: terminalEscMouse.containsMouse ? root.chip : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+                  T { anchors.centerIn: parent; text: "esc"; font.pixelSize: 9; color: root.dim }
+                  MouseArea { id: terminalEscMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.closeTerminal() }
+                }
+              }
+            }
+
+            Rectangle {
+              id: terminalBody
+              x: root.terminalMargin; y: root.terminalHeaderHeight; width: root.terminalBodyWidth; height: root.terminalBodyHeight
+              radius: 12; color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.035); border.color: root.chip; border.width: 1; clip: true
+
+              Repeater {
+                model: root.terminalCells
+                delegate: Item {
+                  id: terminalCell
+                  required property var modelData
+                  required property int index
+                  x: root.terminalCellX(terminalCell.index); y: root.terminalCellY(terminalCell.index); width: root.terminalCellW; height: root.terminalCellH
+
+                  Rectangle { anchors.fill: parent; color: root.terminalBackground(terminalCell.modelData) }
+                  Text {
+                    id: terminalCellLabel
+                    x: 0; y: 1; width: parent.width; height: parent.height - 1
+                    textFormat: Text.PlainText
+                    text: root.terminalCellText(terminalCell.modelData)
+                    color: root.terminalForeground(terminalCell.modelData)
+                    opacity: terminalCell.modelData.dim ? 0.62 : 1
+                    font.family: Style.font.family
+                    font.pixelSize: 12
+                    font.bold: terminalCell.modelData.bold === true
+                    font.italic: terminalCell.modelData.italic === true
+                    font.underline: terminalCell.modelData.underline === true
+                    font.strikeout: terminalCell.modelData.strikethrough === true
+                    renderType: Text.NativeRendering
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    hoverEnabled: false
+                    onClicked: {
+                      root.terminalSend({ type: "click", x: terminalCell.index % root.terminalColumns, y: Math.floor(terminalCell.index / root.terminalColumns) })
+                      terminalFocus.forceActiveFocus()
+                    }
+                    onWheel: function(wheel) {
+                      root.terminalSend({
+                        type: "wheel", x: terminalCell.index % root.terminalColumns, y: Math.floor(terminalCell.index / root.terminalColumns),
+                        direction: wheel.angleDelta.y > 0 ? "up" : "down"
+                      })
+                      wheel.accepted = true
+                    }
+                  }
+                }
+              }
+
+              Rectangle {
+                visible: root.terminalCursor !== null
+                  && root.terminalCursor.x >= 0 && root.terminalCursor.x < root.terminalColumns
+                  && root.terminalCursor.y >= 0 && root.terminalCursor.y < root.terminalRows
+                x: root.terminalCursor ? Number(root.terminalCursor.x) * root.terminalCellW : 0
+                y: root.terminalCursor ? Number(root.terminalCursor.y) * root.terminalCellH : 0
+                width: root.terminalCellW; height: root.terminalCellH
+                color: root.accent; opacity: 0.22; z: 5
+              }
+            }
           }
         }
 

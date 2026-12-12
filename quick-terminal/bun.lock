@@ -1,0 +1,22 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "omaisland-quick-terminal",
+      "dependencies": {
+        "tui": "^0.4.1",
+      },
+      "devDependencies": {
+        "@types/node": "^26.6.12",
+      },
+    },
+  },
+  "packages": {
+    "@types/node": ["@types/node@26.6.12", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg=="],
+
+    "tui": ["tui@0.4.1", "", { "bin": { "tui": "bin/tui.js" } }, "sha512-GupKS3ViU7dPO8k+rV0+nrwsCUrPJswAcKqH2LC94c5IP7ftbh6Ux8GLkk2mwZftgmDf0KcefcuGUQV9Bvkzbw=="],
+
+    "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
+  }
+}
