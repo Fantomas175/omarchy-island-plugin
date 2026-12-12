@@ -271,6 +271,7 @@ process.stdin.on("data", (chunk: string) => {
         case "press": if (confirmMode) confirmationKey(String(message.shortcut || "")); break
         case "escape": if (confirmMode) cancelConfirmation(); else openConfirmation(); break
         case "input": shellWrite(String(message.data || "")); break
+        case "type": shellWrite(String(message.text || message.data || "")); break
         case "paste": shellPaste(String(message.text || "")); break
         case "click": click(Number(message.x), Number(message.y)); break
         case "wheel": wheel(Number(message.x), Number(message.y), message.direction === "up" ? "up" : "down"); break
