@@ -122,5 +122,7 @@
   "terminal.copy": "Copy output · Ctrl+Shift+C",
   "terminal.clear": "Clear output · Ctrl+L",
   "terminal.cancel": "Cancel command · Ctrl+C",
-  "terminal.kill": "Kill terminal + processes"
+  "terminal.kill": "Kill terminal + processes",
+  "terminal.choose": "choose what to do",
+  "terminal.backgroundRunning": "running in background"
 }

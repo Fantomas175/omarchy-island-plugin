@@ -73,10 +73,15 @@ a fresh screenshot, media and a hovering cursor.
 
 A keyboard-driven `terminal` IPC command morphs the pill into a persistent,
 black, pill-styled terminal. A Bun sidecar attaches a real **PTY** to your shell
-and uses `@xterm/headless` terminal emulation; rendered cells, cursor, ANSI /
-256-color / true-color, bold, dim, italic, underline, inverse, strikethrough,
-Unicode widths, scrollback, alternate-screen/full-screen applications, and
-interactive input all work. Output continues while hidden; hiding does not kill.
+and uses `@xterm/headless` terminal emulation; ANSI / 256-color / true-color,
+bold, dim, italic, underline, inverse, strikethrough, Unicode widths, scrollback,
+alternate-screen/full-screen applications, and interactive input all work.
+
+Rendering is built for typing speed: the sidecar diffs the screen, sends only
+changed rows as compact rich-text runs plus background runs, and the pill draws
+one `Text.RichText` line per terminal row instead of a delegate per cell. A key's
+echo normally arrives in a single, sub-frame update. Output continues while
+hidden; hiding does not kill.
 
 ### Your shell
 
@@ -105,25 +110,37 @@ and `Shift` chords are forwarded to the shell/application.
 - `Ctrl+Shift+C`: copy visible output
 - `Ctrl+V` or `Ctrl+Shift+V`: paste
 - `Shift+Insert`: paste
-- `Esc`: open confirmation
-- Shell `Up` / `Down`: shell history; inside confirmation, choose
-- `Esc` inside confirmation: stay
+- `Ctrl+Shift+Q`: hide instantly, leaving the shell and its work running
+- `Esc`: open the custom close menu
+- Shell `Up` / `Down`: shell history; inside the menu, choose
+- `Esc` inside the menu: stay
 
 The bottom bar lists one-word actions for `Esc`, `Ctrl+C`, `Ctrl+Shift+C`,
-`Ctrl+V`, `Ctrl+L`, and `Ctrl+D`.
+`Ctrl+V`, and `Ctrl+Shift+Q`.
 
-### `Esc` confirmation
+### `Esc` close menu
 
 `Esc` does **not** silently kill work. A [Vercel Labs `tui`](https://github.com/vercel-labs/tui)
-`Dialog` + `Listbox`, with pill theme mapping, offers:
+panel is composited over the dimmed terminal, with the shell, working
+directory, running command and elapsed time, and a pill-themed list:
 
-1. **Stay** — return to terminal.
-2. **Keep running in background** — hide pill; shell and processes continue.
-3. **Fully close (kill)** — kill shell/process group and stop renderer.
+1. **Stay** (`s` / `Enter`) — return to the terminal.
+2. **Keep running in background** (`b`) — hide the pill; shell and processes continue.
+3. **Fully close (kill)** (`k`) — kill the shell/process group and stop the renderer.
 
-Confirmation uses `tui` keyboard/mouse rendering, focus and list behavior and a
-spring entrance. `Enter` chooses; `Up` / `Down` select; `Esc` returns. Choices
-can also be clicked in renderer-supported terminals.
+`Up` / `Down` move, `Enter` chooses, `Esc` returns. Rows can also be clicked.
+The panel is drawn by `tui` and arrives as the same compact row stream as the
+terminal, so it costs one overlay, not a second window.
+
+### Background sessions
+
+A hidden session keeps working and leaves a small terminal icon in the compact
+pill: dim while the shell sits at its prompt, bright and gently pulsing while a
+child process is running. While background work runs, the island stays in view
+instead of tucking away, so the icon is visible without hunting for it. Hover
+for the command name; the same chip is on the expanded status card, and both
+reopen the session on click. The sidecar polls the shell's process children only
+while hidden. `exit`, shell exit, kill and `terminalKill` clear the icon.
 
 ### Hiding vs cancel vs kill
 

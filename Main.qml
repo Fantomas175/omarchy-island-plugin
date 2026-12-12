@@ -328,6 +328,7 @@ Item {
     }
     onExited: function(code, status) {
       root.terminalProcReady = false; root.terminalRunning = false; root.terminalBackgroundCount = 0
+      root.terminalBackgroundAlive = false; root.terminalBackgroundRunning = false; root.terminalBackgroundCommands = []
       root.terminalCursor = null; root.terminalStatus = root.terminalOpen ? "renderer stopped" : "hidden"
       if (root.terminalOpen && code !== 0) root.terminalError = "Terminal renderer exited; reopen to retry."
     }
@@ -377,9 +378,13 @@ Item {
   property bool wifiPromptBusy: false
   property string wifiPromptError: ""
   property int page: 0
-  // Quick terminal: render a pill-sized `tui` app inside the same morphing surface.
+  // Quick terminal: a pill-sized terminal surface rendered from compact,
+  // dirty rich-text rows. A hidden session keeps running and reports itself.
   property bool terminalOpen: false
-  property var terminalCells: []
+  property var terminalRowsHtml: []
+  property var terminalRowsBackground: []
+  property var terminalOverlay: null
+  property bool terminalDimmed: false
   property int terminalColumns: 80
   property int terminalRows: 24
   property var terminalCursor: null
@@ -388,6 +393,14 @@ Item {
   property int terminalBackgroundCount: 0
   property bool terminalConfirm: false
   property bool terminalApplicationCursor: false
+  property bool terminalBackgroundAlive: false
+  property bool terminalBackgroundRunning: false
+  property var terminalBackgroundCommands: []
+  Timer {
+    id: terminalFocusPrimeTimer
+    interval: 75
+    onTriggered: if (root.terminalOpen) terminalFocus.forceActiveFocus()
+  }
   onTerminalConfirmChanged: {
     if (terminalConfirm) { terminalFocus.scale = 0.97; terminalConfirmSpring.restart() }
     else terminalFocus.scale = 1.0
@@ -438,10 +451,16 @@ Item {
   readonly property real terminalHeaderHeight: 58
   readonly property real terminalFooterHeight: 24
   readonly property real terminalMargin: 12
-  readonly property int terminalCellW: 8
-  readonly property int terminalCellH: 17
   readonly property real terminalBodyWidth: terminalWidth - 2 * terminalMargin
   readonly property real terminalBodyHeight: terminalHeight - terminalHeaderHeight - terminalFooterHeight - terminalMargin
+  readonly property int terminalFontSize: Style.font.body
+  FontMetrics {
+    id: terminalFontMetrics
+    font.family: Style.font.family
+    font.pixelSize: root.terminalFontSize
+  }
+  readonly property real terminalCellW: terminalFontMetrics.averageCharacterWidth > 0 ? terminalFontMetrics.averageCharacterWidth : 7.2
+  readonly property real terminalCellH: terminalFontMetrics.height > 0 ? terminalFontMetrics.height : 15
   readonly property string terminalRunner: decodeURIComponent(Qt.resolvedUrl("quick-terminal/run.sh").toString().replace("file://", ""))
   readonly property bool expanded: !menuSwitching && (hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen || wifiPromptOpen || launcherOpen || terminalOpen)
   Timer { id: forcedTimer; interval: 30000; onTriggered: root.forcedOpen = false }
@@ -1133,7 +1152,9 @@ Item {
     function terminalClear(): string { root.clearTerminal(); return "ok" }
     function terminalState(): string {
       return JSON.stringify({ open: root.terminalOpen, running: root.terminalRunning, status: root.terminalStatus,
-        background: root.terminalBackgroundCount, confirm: root.terminalConfirm, error: root.terminalError, columns: root.terminalColumns, rows: root.terminalRows })
+        background: root.terminalBackgroundCount, backgroundAlive: root.terminalBackgroundAlive,
+        backgroundRunning: root.terminalBackgroundRunning, commands: root.terminalBackgroundCommands,
+        confirm: root.terminalConfirm, error: root.terminalError, columns: root.terminalColumns, rows: root.terminalRows })
     }
     function search(query: string): string {
       root.openLauncher(String(query || ""))
@@ -1755,8 +1776,6 @@ Item {
       urgent: terminalColorToHex(root.urgent), orange: terminalColorToHex(root.orange)
     }
   }
-  function terminalForeground(cell) { return TerminalRender.cellForeground(cell, root.fg, "#000000") }
-  function terminalBackground(cell) { return TerminalRender.cellBackground(cell, root.fg, "#000000") }
   function terminalSend(message) {
     var line = JSON.stringify(message)
     if (!terminalProcReady || !terminalProc.running) {
@@ -1780,16 +1799,50 @@ Item {
     try { message = JSON.parse(String(line || "")) } catch (e) { return }
     if (!message || typeof message !== "object") return
     if (message.type === "frame") {
-      terminalCells = Array.isArray(message.cells) ? message.cells : []
-      terminalColumns = Math.max(1, Number(message.columns) || 1); terminalRows = Math.max(1, Number(message.rows) || 1)
+      var nextColumns = Math.max(1, Number(message.columns) || 1)
+      var nextRows = Math.max(1, Number(message.rows) || 1)
+      var reset = message.full === true || nextRows !== terminalRows || nextColumns !== terminalColumns
+        || terminalRowsHtml.length !== nextRows
+      terminalColumns = nextColumns; terminalRows = nextRows
+      if (reset) {
+        var html = []; var backgrounds = []
+        for (var i = 0; i < nextRows; i++) { html.push(""); backgrounds.push([]) }
+        terminalRowsHtml = html; terminalRowsBackground = backgrounds
+      }
+      if (Array.isArray(message.lines) && message.lines.length > 0) {
+        var nextHtml = terminalRowsHtml.slice()
+        var nextBackgrounds = terminalRowsBackground.slice()
+        for (var j = 0; j < message.lines.length; j++) {
+          var row = message.lines[j]
+          if (!row || row.y < 0 || row.y >= nextRows) continue
+          nextHtml[row.y] = String(row.h || "")
+          nextBackgrounds[row.y] = Array.isArray(row.b) ? row.b : []
+        }
+        terminalRowsHtml = nextHtml; terminalRowsBackground = nextBackgrounds
+      }
+      terminalOverlay = message.overlay && Array.isArray(message.overlay.lines) ? message.overlay : null
+      terminalDimmed = message.dimmed === true
       terminalCursor = message.cursor || null; terminalStatus = String(message.status || "ready")
-      terminalRunning = message.running === true; terminalBackgroundCount = Number(message.background) || 0; terminalConfirm = message.confirm === true; terminalApplicationCursor = message.applicationCursor === true
+      terminalRunning = message.running === true; terminalBackgroundCount = Number(message.background) || 0
+      terminalConfirm = message.confirm === true; terminalApplicationCursor = message.applicationCursor === true
+      if (terminalRunning) terminalBackgroundAlive = true
+      return
+    }
+    if (message.type === "status") {
+      terminalBackgroundAlive = message.alive === true
+      terminalBackgroundRunning = message.running === true
+      terminalBackgroundCommands = Array.isArray(message.commands) ? message.commands : []
       return
     }
     if (message.type === "copy") {
       var copyText = String(message.text || ""); if (copyText !== "") Quickshell.execDetached(["wl-copy", "--", copyText]); return
     }
-    if (message.type === "close") { closeTerminal(); return }
+    if (message.type === "close") {
+      terminalBackgroundAlive = true
+      terminalBackgroundRunning = message.running === true
+      terminalBackgroundCommands = Array.isArray(message.commands) ? message.commands : []
+      closeTerminal(); return
+    }
     if (message.type === "kill") { killTerminal(); return }
     if (message.type === "shell-exit") { killTerminal(); return }
     if (message.type === "error") { terminalError = String(message.message || "Terminal renderer error").slice(0, 500); return }
@@ -1800,24 +1853,33 @@ Item {
     if (menuSwitching) { settingsMenuSwitchTimer.stop(); menuSwitching = false; pendingLyricsPage = false }
     root.endTakeover(); root.peek = false; peekTimer.stop(); leaveTimer.stop()
     terminalOpen = true; terminalError = ""; terminalCursor = null; terminalConfirm = false; root.forcedOpen = true
+    terminalFocusPrimeTimer.restart()
     if (!terminalProc.running) terminalProc.running = true
     Qt.callLater(function() { if (terminalOpen) terminalSend({ type: "show" }); if (terminalOpen) terminalResize() })
     Qt.callLater(function() { if (terminalOpen) terminalFocus.forceActiveFocus() })
   }
   function closeTerminal() {
     if (!terminalOpen) return
-    terminalOpen = false; terminalCursor = null; terminalConfirm = false; if (forcedOpen) forcedOpen = false; terminalSend({ type: "hide" })
+    terminalOpen = false; terminalCursor = null; terminalConfirm = false; terminalDimmed = false; terminalOverlay = null
+    terminalBackgroundAlive = terminalProc.running; terminalStatus = "hidden"
+    terminalFocusPrimeTimer.stop()
+    if (forcedOpen) forcedOpen = false
+    terminalSend({ type: "hide" })
   }
   function toggleTerminal() { if (terminalOpen) closeTerminal(); else openTerminal() }
   function killTerminal() {
     terminalSend({ type: "kill" }); if (terminalProc.running) terminalProc.running = false
-    terminalProcReady = false; terminalPendingMessages = []; terminalCells = []; terminalCursor = null
-    terminalRunning = false; terminalBackgroundCount = 0; terminalConfirm = false; terminalStatus = "killed"; terminalOpen = false; if (forcedOpen) forcedOpen = false
+    terminalProcReady = false; terminalPendingMessages = []
+    terminalRowsHtml = []; terminalRowsBackground = []; terminalOverlay = null; terminalCursor = null; terminalDimmed = false
+    terminalRunning = false; terminalBackgroundCount = 0; terminalConfirm = false; terminalStatus = "killed"
+    terminalBackgroundAlive = false; terminalBackgroundRunning = false; terminalBackgroundCommands = []
+    terminalFocusPrimeTimer.stop()
+    terminalOpen = false; if (forcedOpen) forcedOpen = false
   }
   function cancelTerminal() { terminalSend({ type: "cancel" }) }
   function clearTerminal() { terminalSend({ type: "clear" }) }
   function terminalPaste() { if (!clipboardProc.running) clipboardProc.running = true }
-  function terminalCopy() { terminalSend({ type: "press", shortcut: "ctrl+shift+c" }) }
+  function terminalCopy() { terminalSend({ type: "copy" }) }
   function terminalShortcut(event) {
     var key = event.key, name = ""
     if (key === Qt.Key_Escape) name = "escape"
@@ -1849,6 +1911,8 @@ Item {
       if (key === Qt.Key_Escape) terminalSend({ type: "escape" })
       else if (confirmName !== "") terminalSend({ type: "press", shortcut: confirmName })
       else if ((event.modifiers & Qt.ControlModifier) && key === Qt.Key_C) terminalSend({ type: "press", shortcut: "ctrl+c" })
+      else if (!(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
+        && key >= Qt.Key_A && key <= Qt.Key_Z) terminalSend({ type: "press", shortcut: String.fromCharCode(key + 32) })
       return
     }
 
@@ -1857,6 +1921,7 @@ Item {
     var shift = (event.modifiers & Qt.ShiftModifier) !== 0
     var alt = (event.modifiers & Qt.AltModifier) !== 0
     var meta = (event.modifiers & Qt.MetaModifier) !== 0
+    if (ctrl && shift && key === Qt.Key_Q) { root.closeTerminal(); return }
     if (ctrl && shift && key === Qt.Key_C) { terminalCopy(); return }
     if (((ctrl || shift) && key === Qt.Key_V) || key === Qt.Key_Paste || shift && key === Qt.Key_Insert) { terminalPaste(); return }
     if (key === Qt.Key_Copy) { terminalCopy(); return }
@@ -1912,9 +1977,6 @@ Item {
     if (key === Qt.Key_Space) return prefix + " "
     return prefix + (event.text || "")
   }
-  function terminalCellX(index) { return (index % terminalColumns) * terminalCellW }
-  function terminalCellY(index) { return Math.floor(index / terminalColumns) * terminalCellH }
-  function terminalCellText(cell) { return cell && cell.text ? String(cell.text) : "" }
 
   function openLauncher(query) {
     var q = typeof query === "string" ? query : ""
@@ -3202,7 +3264,7 @@ Item {
     : (takeover !== "" ? 0.55 : (glowColor.a > 0 ? 0.28 : 0))
 
   // ---- Geometry. A floating capsule that grows downward when it has news.
-  readonly property real compactW: (hasMedia ? 222 : 132) + activeCount * 20
+  readonly property real compactW: (hasMedia ? 222 : 132) + activeCount * 20 + (terminalBackgroundAlive && !terminalOpen ? 22 : 0)
   readonly property real compactH: 32
   readonly property real topGap: 4
   readonly property real maxCardW: 460
@@ -3231,8 +3293,10 @@ Item {
     }
     return false
   }
+  // Background terminal work keeps the island in view, like playback does:
+  // the compact terminal glyph is the only sign the session is still running.
   readonly property bool tucked: autoHide && !menuSwitching && !desktopEmpty
-    && takeover === "" && !expanded && !panelOpen
+    && takeover === "" && !expanded && !panelOpen && !terminalBackgroundRunning
   function peekPop(ms) {
     peek = true
     peekTimer.interval = Math.max(1000, ms || 3000)
@@ -3496,6 +3560,9 @@ Item {
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.layer: WlrLayer.Top
     WlrLayershell.namespace: "maestro-island"
+    // A terminal summoned by shortcut must take the keyboard immediately. The
+    // surface is always mapped, so Hyprland only grants focus for Exclusive;
+    // switching to OnDemand after the prime drops it again.
     WlrLayershell.keyboardFocus: (root.settingsMenuOpen || root.trayMenuOpen || root.wifiPromptOpen || root.launcherOpen || root.terminalOpen) ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     mask: Region { item: hitZone }
 
@@ -3697,6 +3764,43 @@ Item {
             text: root.hasMedia ? root.player.trackTitle : ""
             elide: Text.ElideRight
             anchors.verticalCenter: parent.verticalCenter
+          }
+          Item {
+            id: terminalBackgroundChip
+            visible: root.terminalBackgroundAlive && !root.terminalOpen
+            width: visible ? 18 : 0
+            height: 18
+            anchors.verticalCenter: parent.verticalCenter
+
+            Rectangle {
+              anchors.fill: parent
+              radius: 6
+              color: root.terminalBackgroundRunning ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
+                : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+            }
+            G {
+              id: terminalBackgroundGlyph
+              anchors.centerIn: parent
+              text: "\ue795"
+              color: root.terminalBackgroundRunning ? root.accent : root.dim
+              opacity: root.terminalBackgroundRunning ? 1.0 : 0.55
+              font.pixelSize: 14
+              SequentialAnimation on opacity {
+                running: root.terminalBackgroundRunning
+                loops: Animation.Infinite
+                NumberAnimation { to: 0.42; duration: 900; easing.type: Easing.InOutSine }
+                NumberAnimation { to: 1.0; duration: 900; easing.type: Easing.InOutSine }
+              }
+            }
+            MouseArea {
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onEntered: root.showTip(strings.t("terminal.title") + (root.terminalBackgroundCommands.length > 0
+                ? " · " + root.terminalBackgroundCommands.join(", ") : " · " + strings.t("terminal.backgroundRunning")), parent)
+              onExited: root.hideTip(parent)
+              onClicked: root.openTerminal()
+            }
           }
           Repeater {
             model: root.privacyItems.filter(function(i) { return i.on })
@@ -4104,6 +4208,17 @@ Item {
           Row {
             spacing: 2
             anchors.verticalCenter: parent.verticalCenter
+            RoundChip {
+              visible: root.terminalBackgroundAlive && !root.terminalOpen
+              box: 24
+              glyph: "\ue795"
+              tip: strings.t("terminal.title") + (root.terminalBackgroundCommands.length > 0
+                ? " · " + root.terminalBackgroundCommands.join(", ") : " · " + strings.t("terminal.backgroundRunning"))
+              active: root.terminalBackgroundRunning
+              activeFill: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.20)
+              ink: root.terminalBackgroundRunning ? root.accent : root.dim
+              onHit: root.openTerminal()
+            }
             Repeater {
               model: root.statusItems
               delegate: RoundChip {
@@ -5460,7 +5575,7 @@ Item {
           }
         }
 
-        // ================= Quick terminal: pill-sized `tui` renderer =================
+        // ================= Quick terminal: pill-sized terminal surface =================
         Item {
           id: terminalView
           anchors.fill: parent
@@ -5480,19 +5595,40 @@ Item {
               x: 0; y: 0; width: parent.width; height: root.terminalHeaderHeight
               color: "transparent"
 
-              G {
-                anchors { left: parent.left; leftMargin: 18; verticalCenter: parent.verticalCenter }
-                text: ""; color: root.accent; font.pixelSize: 20
+              Rectangle {
+                anchors { left: parent.left; leftMargin: 16; verticalCenter: parent.verticalCenter }
+                width: 30; height: 30; radius: 9
+                color: root.terminalRunning ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.10) : "transparent"
+                G {
+                  anchors.centerIn: parent
+                  text: "\ue795"; color: root.terminalRunning ? root.accent : root.dim; font.pixelSize: 19
+                }
               }
               Column {
-                anchors { left: parent.left; leftMargin: 46; verticalCenter: parent.verticalCenter; right: terminalActions.left; rightMargin: 8 }
+                anchors { left: parent.left; leftMargin: 54; verticalCenter: parent.verticalCenter; right: terminalActions.left; rightMargin: 8 }
                 spacing: 1
                 T { text: strings.t("terminal.title"); color: root.fg; font.pixelSize: 13; font.bold: true }
-                T {
-                  width: parent.width
-                  text: root.terminalError !== "" ? root.terminalError : (root.terminalStatus + (root.terminalBackgroundCount > 0 ? " · " + root.terminalBackgroundCount + " background" : ""))
-                  color: root.terminalError !== "" ? root.urgent : root.dim
-                  font.pixelSize: 9; elide: Text.ElideRight
+                Row {
+                  spacing: 5
+                  Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 5; height: 5; radius: 2.5
+                    color: root.terminalError !== "" ? root.urgent : (root.terminalRunning ? root.green : root.dim)
+                    SequentialAnimation on opacity {
+                      running: root.terminalRunning && root.terminalError === ""
+                      loops: Animation.Infinite
+                      NumberAnimation { to: 0.35; duration: 780; easing.type: Easing.InOutSine }
+                      NumberAnimation { to: 1.0; duration: 780; easing.type: Easing.InOutSine }
+                    }
+                  }
+                  T {
+                    width: Math.max(80, root.terminalWidth - 320)
+                    text: root.terminalError !== "" ? root.terminalError
+                      : (root.terminalConfirm ? strings.t("terminal.choose")
+                      : (root.terminalStatus + (root.terminalBackgroundCount > 0 ? " · " + root.terminalBackgroundCount + " background" : "")))
+                    color: root.terminalError !== "" ? root.urgent : root.dim
+                    font.pixelSize: 9; elide: Text.ElideRight
+                  }
                 }
               }
               Row {
@@ -5504,7 +5640,8 @@ Item {
                 IconBtn { visible: root.terminalRunning; box: 26; glyph: "󰜺"; ink: root.orange; tip: strings.t("terminal.cancel"); onHit: root.cancelTerminal() }
                 IconBtn { box: 26; glyph: "󰆴"; ink: root.dim; tip: strings.t("terminal.kill"); onHit: root.killTerminal() }
                 Rectangle {
-                  width: 36; height: 20; radius: 10; color: terminalEscMouse.containsMouse ? root.chip : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
+                  width: 36; height: 20; radius: 10
+                  color: terminalEscMouse.containsMouse ? root.chip : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.06)
                   T { anchors.centerIn: parent; text: "esc"; font.pixelSize: 9; color: root.dim }
                   MouseArea { id: terminalEscMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.closeTerminal() }
                 }
@@ -5516,56 +5653,126 @@ Item {
               x: root.terminalMargin; y: root.terminalHeaderHeight; width: root.terminalBodyWidth; height: root.terminalBodyHeight
               radius: 0; color: "#000000"; border.width: 0; clip: true
 
-              Repeater {
-                model: root.terminalCells
-                delegate: Item {
-                  id: terminalCell
-                  required property var modelData
-                  required property int index
-                  x: root.terminalCellX(terminalCell.index); y: root.terminalCellY(terminalCell.index); width: root.terminalCellW; height: root.terminalCellH
+              // Base screen. One rich-text row per line, plus only the background
+              // runs that differ from black. This replaces a delegate per cell.
+              Item {
+                anchors.fill: parent
+                opacity: root.terminalDimmed ? 0.22 : 1
+                Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
 
-                  Rectangle { anchors.fill: parent; color: root.terminalBackground(terminalCell.modelData) }
-                  Text {
-                    id: terminalCellLabel
-                    x: 0; y: 1; width: parent.width; height: parent.height - 1
-                    textFormat: Text.PlainText
-                    text: root.terminalCellText(terminalCell.modelData)
-                    color: root.terminalForeground(terminalCell.modelData)
-                    opacity: terminalCell.modelData.dim ? 0.62 : 1
-                    font.family: Style.font.family
-                    font.pixelSize: 12
-                    font.bold: terminalCell.modelData.bold === true
-                    font.italic: terminalCell.modelData.italic === true
-                    font.underline: terminalCell.modelData.underline === true
-                    font.strikeout: terminalCell.modelData.strikethrough === true
-                    renderType: Text.NativeRendering
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    hoverEnabled: false
-                    onClicked: {
-                      root.terminalSend({ type: "click", x: terminalCell.index % root.terminalColumns, y: Math.floor(terminalCell.index / root.terminalColumns) })
-                      terminalFocus.forceActiveFocus()
+                Repeater {
+                  model: root.terminalRows
+                  delegate: Item {
+                    required property int index
+                    x: 0; y: index * root.terminalCellH
+                    width: terminalBody.width; height: root.terminalCellH
+
+                    Repeater {
+                      model: root.terminalRowsBackground[index] || []
+                      delegate: Rectangle {
+                        required property var modelData
+                        x: modelData.x * root.terminalCellW
+                        y: 0
+                        width: modelData.w * root.terminalCellW
+                        height: root.terminalCellH
+                        color: modelData.c
+                      }
                     }
-                    onWheel: function(wheel) {
-                      root.terminalSend({
-                        type: "wheel", x: terminalCell.index % root.terminalColumns, y: Math.floor(terminalCell.index / root.terminalColumns),
-                        direction: wheel.angleDelta.y > 0 ? "up" : "down"
-                      })
-                      wheel.accepted = true
+                    Text {
+                      width: parent.width; height: parent.height
+                      text: root.terminalRowsHtml[index] || ""
+                      textFormat: Text.RichText
+                      wrapMode: Text.NoWrap
+                      clip: true
+                      verticalAlignment: Text.AlignVCenter
+                      font.family: Style.font.family
+                      font.pixelSize: root.terminalFontSize
+                      renderType: Text.NativeRendering
+                    }
+                  }
+                }
+              }
+
+              // The `tui` escape menu is composited over the dimmed shell, so the
+              // terminal is still readable behind it.
+              Item {
+                id: terminalOverlayItem
+                visible: root.terminalOverlay !== null
+                x: root.terminalOverlay ? Number(root.terminalOverlay.x) * root.terminalCellW : 0
+                y: root.terminalOverlay ? Number(root.terminalOverlay.y) * root.terminalCellH : 0
+                width: root.terminalOverlay ? Number(root.terminalOverlay.columns) * root.terminalCellW : 0
+                height: root.terminalOverlay ? Number(root.terminalOverlay.rows) * root.terminalCellH : 0
+                clip: true
+                z: 4
+
+                Rectangle {
+                  anchors.fill: parent
+                  color: root.terminalOverlay && root.terminalOverlay.background ? root.terminalOverlay.background : "#141414"
+                }
+
+                Repeater {
+                  model: root.terminalOverlay ? root.terminalOverlay.lines : []
+                  delegate: Item {
+                    required property var modelData
+                    x: 0; y: modelData.y * root.terminalCellH
+                    width: terminalOverlayItem.width; height: root.terminalCellH
+
+                    Repeater {
+                      model: modelData.b || []
+                      delegate: Rectangle {
+                        required property var modelData
+                        x: modelData.x * root.terminalCellW
+                        y: 0
+                        width: modelData.w * root.terminalCellW
+                        height: root.terminalCellH
+                        color: modelData.c
+                      }
+                    }
+                    Text {
+                      width: parent.width; height: parent.height
+                      text: modelData.h || ""
+                      textFormat: Text.RichText
+                      wrapMode: Text.NoWrap
+                      clip: true
+                      verticalAlignment: Text.AlignVCenter
+                      font.family: Style.font.family
+                      font.pixelSize: root.terminalFontSize
+                      renderType: Text.NativeRendering
                     }
                   }
                 }
               }
 
               Rectangle {
-                visible: root.terminalCursor !== null
+                visible: !root.terminalConfirm && root.terminalCursor !== null
                   && root.terminalCursor.x >= 0 && root.terminalCursor.x < root.terminalColumns
                   && root.terminalCursor.y >= 0 && root.terminalCursor.y < root.terminalRows
                 x: root.terminalCursor ? Number(root.terminalCursor.x) * root.terminalCellW : 0
                 y: root.terminalCursor ? Number(root.terminalCursor.y) * root.terminalCellH : 0
                 width: root.terminalCellW; height: root.terminalCellH
-                color: root.accent; opacity: 0.22; z: 5
+                color: root.accent; opacity: 0.28; z: 5
+                SequentialAnimation on opacity {
+                  running: visible
+                  loops: Animation.Infinite
+                  NumberAnimation { to: 0.06; duration: 620; easing.type: Easing.InOutSine }
+                  NumberAnimation { to: 0.30; duration: 620; easing.type: Easing.InOutSine }
+                }
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                hoverEnabled: false
+                onClicked: {
+                  root.terminalSend({ type: "click", x: Math.floor(mouse.x / root.terminalCellW), y: Math.floor(mouse.y / root.terminalCellH) })
+                  terminalFocus.forceActiveFocus()
+                }
+                onWheel: function(wheel) {
+                  root.terminalSend({
+                    type: "wheel", x: Math.floor(wheel.x / root.terminalCellW), y: Math.floor(wheel.y / root.terminalCellH),
+                    direction: wheel.angleDelta.y > 0 ? "up" : "down"
+                  })
+                  wheel.accepted = true
+                }
               }
             }
 
@@ -5580,8 +5787,7 @@ Item {
                   { key: "Ctrl+C", value: "stop" },
                   { key: "Ctrl+Shift+C", value: "copy" },
                   { key: "Ctrl+V", value: "paste" },
-                  { key: "Ctrl+L", value: "clear" },
-                  { key: "Ctrl+D", value: "eof" }
+                  { key: "Ctrl+Shift+Q", value: "hide" }
                 ]
                 delegate: Row {
                   id: shortcutCell
