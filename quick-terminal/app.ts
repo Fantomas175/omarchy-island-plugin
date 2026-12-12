@@ -1,274 +1,260 @@
-import { spawn, type ChildProcess } from "node:child_process"
+import { Terminal, type IBufferCell } from "@xterm/headless"
 import {
-  createKeymap,
   createTestApp,
   defaultTheme,
-  drawHelp,
-  Input,
-  matchesShortcut,
-  ScrollArea,
+  Dialog,
+  Listbox,
   text,
-  wrap,
   type Frame,
-  type Key,
-  type StyleInput,
   type Theme,
 } from "tui"
 
-const MAX_OUTPUT_CHARS = 256_000
-const MAX_COMMAND_HISTORY = 100
-const CWD = process.env.OMAISLAND_TERMINAL_CWD || process.cwd()
-const ANSI_OSC = /\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g
-const ANSI_CSI = /(?:\x1B\[|\x9B)[0-?]*[ -/]*[@-~]/g
-const ANSI_OTHER = /\x1B[@-_]/g
-type HexColor = `#${string}`
+const CONFIRM_ITEMS = [
+  { value: "stay", label: "Stay" },
+  { value: "background", label: "Keep running in background" },
+  { value: "kill", label: "Fully close (kill)" },
+] as const
+type ConfirmChoice = (typeof CONFIRM_ITEMS)[number]["value"]
 type JsonMessage = { type?: string; [key: string]: unknown }
-
-function stripAnsi(value: string) {
-  return value.replace(ANSI_OSC, "").replace(ANSI_CSI, "").replace(ANSI_OTHER, "").replace(/\u0000/g, "")
+type RenderedCell = {
+  text: string
+  fg: string | number
+  bg: string | number
+  bold: boolean
+  dim: boolean
+  italic: boolean
+  underline: boolean
+  inverse: boolean
+  strikethrough: boolean
+  link: string
+  width: 0 | 1 | 2
 }
-function normalizeOutput(value: string) { return stripAnsi(value).replace(/\r\n/g, "\n").replace(/\r/g, "\n") }
+
+const HOME = process.env.HOME || process.cwd()
+const CWD = process.env.OMAISLAND_TERMINAL_CWD || HOME
+const SHELL = process.env.SHELL || process.env.ComSpec || "/bin/bash"
+const SHELL_NAME = SHELL.replace(/\\/g, "/").split("/").pop()?.toLowerCase() || "shell"
+
 function send(message: unknown): boolean { return process.stdout.write(JSON.stringify(message) + "\n") }
 function emitError(message: string) { send({ type: "error", message }) }
 
-let output = [
-  "OmaIsland quick terminal",
-  "Run instant commands. Output stays while hidden.",
-  "Enter run · Ctrl+B background · Ctrl+C cancel · Ctrl+Shift+C copy · Ctrl+L clear",
-  "",
-].join("\n")
-let command = ""
-let history: string[] = []
-let historyIndex = -1
-let historyDraft = ""
-let foreground: ChildProcess | null = null
-let background = new Map<number, ChildProcess>()
-let nextBackgroundId = 1
-let cancelled = new Set<ChildProcess>()
-let lastExitCode: number | null = null
-let lastSignal: string | null = null
-let app: ReturnType<typeof createTestApp> | null = null
-let copyCursor = 0
-
-const keymap = createKeymap([
-  { keys: "enter", action: "run", description: "run" },
-  { keys: "ctrl+b", action: "background", description: "background" },
-  { keys: "ctrl+c", action: "cancel", description: "cancel" },
-  { keys: "ctrl+shift+c", action: "copy", description: "copy" },
-  { keys: "ctrl+v", action: "paste", description: "paste" },
-  { keys: "ctrl+l", action: "clear", description: "clear" },
-  { keys: "up", action: "history", description: "history" },
-  { keys: "escape", action: "hide", description: "hide" },
-])
-
-function appendBounded(value: string) {
-  let next = output + value
-  if (next.length > MAX_OUTPUT_CHARS) next = "[older output truncated]\n" + next.slice(next.length - MAX_OUTPUT_CHARS + 32)
-  output = next
-  render()
-}
-function appendLine(value: string) { appendBounded((output.length === 0 || output.endsWith("\n") ? "" : "\n") + value + "\n") }
-function appendText(value: string) { appendBounded(value) }
-function outputLines(width: number) {
-  const result: string[] = []
-  const columns = Math.max(1, width)
-  for (const line of output.split("\n")) {
-    if (line === "") { result.push(""); continue }
-    result.push(...wrap(line, columns))
-  }
-  return result.length > 0 ? result : [""]
-}
-
-function hexColor(value: string | undefined, fallback: HexColor): HexColor {
-  return (value && value.startsWith("#") ? value : fallback) as HexColor
-}
-function pillTheme(palette: Record<string, string> = {}): Theme {
-  const fg = hexColor(palette.fg, "#ffffff")
-  const dim = hexColor(palette.dim, "#a1a1a1")
-  const accent = hexColor(palette.accent, "#3291ff")
-  const chip = hexColor(palette.chip, "#292929")
-  const fieldStyle: StyleInput = { fg, bg: chip }
-  return {
-    ...defaultTheme,
-    primary: { fg: accent, bold: true },
-    success: { fg: hexColor(palette.success, "#30d158") },
-    destructive: { fg: hexColor(palette.urgent, "#ff453a") },
-    warning: { fg: hexColor(palette.orange, "#ff9f0a") },
-    info: { fg: accent },
-    muted: { fg: dim },
-    highlight: { fg, bg: chip },
-    selected: { fg: accent, bold: true },
-    code: { fg: accent },
-    link: { fg: accent, underline: true },
-    heading: { fg, bold: true },
-    border: { fg: dim },
-    match: { fg: accent, bold: true },
-    disabled: { fg: dim },
-    hover: { fg, bg: chip },
-    active: { fg: accent, bg: chip },
-    selection: { fg, bg: chip },
-    focusBorder: { fg: accent },
-    surface: fieldStyle,
-  }
-}
-
+let term: Terminal | null = null
+let shellProc: Bun.Subprocess | null = null
 let renderTimer: ReturnType<typeof setTimeout> | null = null
 let renderBackpressure = false
 let renderPending = false
 let renderHidden = false
 let lastFrameKey = ""
+let confirmMode = false
+let confirmChoice: ConfirmChoice = "stay"
+let confirmApp: ReturnType<typeof createTestApp> | null = null
+let confirmPalette: Record<string, string> = {}
+let columns = 80
+let rows = 24
 
-function drainCopied() {
-  if (!app) return
-  const copied = app.copied()
-  for (; copyCursor < copied.length; copyCursor++) if (!send({ type: "copy", text: copied[copyCursor] })) { renderBackpressure = true; renderPending = true }
+// The shell can provide its own keybindings, prompt, history, aliases and
+// completion. We only describe this pill's additional shortcuts.
+function pillTheme(palette: Record<string, string> = {}): Theme {
+  const fg = (palette.fg || "#ffffff") as `#${string}`
+  const dim = (palette.dim || "#a1a1a1") as `#${string}`
+  const accent = (palette.accent || "#3291ff") as `#${string}`
+  const chip = (palette.chip || "#292929") as `#${string}`
+  return {
+    ...defaultTheme,
+    primary: { fg: accent, bold: true },
+    muted: { fg: dim },
+    highlight: { fg, bg: chip },
+    selected: { fg: accent, bold: true },
+    focusBorder: { fg: accent },
+    border: { fg: dim },
+    heading: { fg, bold: true },
+  }
+}
+
+function renderConfirmation(frame: Frame) {
+  const items = CONFIRM_ITEMS.map((item) => ({ value: item.value, label: item.label }))
+  Dialog.Root(frame, { id: "escape-confirmation", open: true, title: "Close terminal?", dismissible: false }, (root) =>
+    Dialog.Content(root, frame.rect, (content) => {
+      const rect = content.rect
+      text(content.frame, rect.x + 1, rect.y + 1, "Escape", content.frame.theme.muted, rect)
+      const listRect = { x: rect.x + 1, y: rect.y + 3, columns: Math.max(1, rect.columns - 2), rows: Math.max(1, rect.rows - 5) }
+      Listbox.Root(content.frame, { id: "escape-choices", items, value: confirmChoice, loop: true, spaceSelects: true, onValueChange: (value: string) => { confirmChoice = value as ConfirmChoice } }, (listRoot) =>
+        Listbox.Content(listRoot, listRect),
+      )
+      text(content.frame, rect.x + 1, rect.y + rect.rows - 2, "Enter choose · Esc stay", content.frame.theme.muted, rect)
+    }),
+  )
+}
+
+function getConfirmApp() {
+  if (!confirmApp) {
+    confirmApp = createTestApp({ columns, rows, mouse: true, view: renderConfirmation, keys: () => false, theme: pillTheme(confirmPalette) })
+  } else confirmApp.resize(columns, rows)
+  return confirmApp
+}
+
+function cellColor(cell: IBufferCell, kind: "fg" | "bg"): string | number {
+  const rgb = kind === "fg" ? cell.isFgRGB() : cell.isBgRGB()
+  const palette = kind === "fg" ? cell.isFgPalette() : cell.isBgPalette()
+  const value = kind === "fg" ? cell.getFgColor() : cell.getBgColor()
+  if (rgb) {
+    const hex = Math.max(0, value).toString(16).padStart(6, "0").slice(-6)
+    return `#${hex}`
+  }
+  if (palette) return Math.max(0, Math.min(255, value))
+  return "default"
+}
+
+function shellCells(): RenderedCell[] {
+  if (!term) return []
+  const buffer = term.buffer.active
+  const cells: RenderedCell[] = []
+  const reusable = buffer.getNullCell()
+  const viewportY = buffer.viewportY
+  for (let y = 0; y < term.rows; y++) {
+    const line = buffer.getLine(viewportY + y)
+    for (let x = 0; x < term.cols; x++) {
+      const cell = line?.getCell(x, reusable)
+      if (!cell) {
+        cells.push({ text: " ", fg: "default", bg: "default", bold: false, dim: false, italic: false, underline: false, inverse: false, strikethrough: false, link: "", width: 1 })
+        continue
+      }
+      const width = cell.getWidth() === 0 ? 0 : cell.getWidth() === 2 ? 2 : 1
+      cells.push({
+        text: width === 0 ? "" : (cell.getChars() || " "), fg: cellColor(cell, "fg"), bg: cellColor(cell, "bg"), bold: cell.isBold() !== 0,
+        dim: cell.isDim() !== 0, italic: cell.isItalic() !== 0, underline: cell.isUnderline() !== 0, inverse: cell.isInverse() !== 0,
+        strikethrough: cell.isStrikethrough() !== 0, link: "", width,
+      })
+    }
+  }
+  return cells
+}
+
+function confirmationCells(): RenderedCell[] {
+  const app = getConfirmApp()
+  app.frame.redraw(); app.settle()
+  const rawCells = app.frame.cells
+  const cells: RenderedCell[] = []
+  for (let y = 0; y < app.frame.rect.rows; y++) for (let x = 0; x < app.frame.rect.columns; x++) {
+    const i = y * rawCells.columns + x
+    const cell = app.cell(x, y)
+    const width = rawCells.widths[i] ?? 1
+    cells.push({ ...cell, width: width === 0 ? 0 : width === 2 ? 2 : 1 })
+  }
+  return cells
 }
 
 function renderNow() {
-  if (!app || renderHidden) return
+  if (!term || renderHidden) return
   if (renderBackpressure) { renderPending = true; return }
-  app.frame.redraw()
-  app.settle()
-  const rect = app.frame.rect
-  const cells: unknown[] = []
-  const rawCells = app.frame.cells
-  for (let y = 0; y < rect.rows; y++) for (let x = 0; x < rect.columns; x++) {
-    const i = y * rawCells.columns + x
-    const cell = app.cell(x, y)
-    cells.push({ ...cell, width: rawCells.widths[i] ?? 1 })
-  }
-  const cursor = app.frame.cursor
-  const status = foreground ? "running" : background.size > 0 ? `background ${background.size}`
-    : lastExitCode === null ? "ready" : lastExitCode === 0 ? "done" : `exit ${lastExitCode}${lastSignal ? ` (${lastSignal})` : ""}`
-  const frame = { type: "frame", columns: rect.columns, rows: rect.rows, cells, cursor, status, running: foreground !== null, background: background.size, cwd: CWD }
-  const key = JSON.stringify({ cells, cursor, status, running: frame.running, background: frame.background, columns: frame.columns, rows: frame.rows })
-  if (key !== lastFrameKey) {
-    lastFrameKey = key
-    if (!send(frame)) { renderBackpressure = true; renderPending = true }
-  }
-  drainCopied()
+  const cells = confirmMode ? confirmationCells() : shellCells()
+  const buffer = term.buffer.active
+  const status = shellProc ? (confirmMode ? "close?" : "running") : "shell exited"
+  const frame = { type: "frame", columns: term.cols, rows: term.rows, cells, cursor: confirmMode ? (getConfirmApp().frame.cursor || null) : { x: buffer.cursorX, y: buffer.cursorY },
+    status, running: shellProc !== null, background: 0, confirm: confirmMode, applicationCursor: term.modes.applicationCursorKeysMode, shell: SHELL_NAME, cwd: CWD }
+  const key = JSON.stringify(frame)
+  if (key === lastFrameKey) return
+  lastFrameKey = key
+  if (!send(frame)) { renderBackpressure = true; renderPending = true }
 }
 
 function render() {
-  if (!app) return
-  if (renderHidden) { drainCopied(); return }
+  if (renderHidden) return
   if (renderTimer || renderBackpressure) { renderPending = true; return }
   renderTimer = setTimeout(() => { renderTimer = null; renderNow() }, 33)
   renderTimer.unref?.()
 }
 
-function view(frame: Frame) {
-  const rect = frame.rect
-  const commandRect = { x: rect.x, y: rect.y, columns: rect.columns, rows: 1 }
-  const footerRect = { x: rect.x, y: rect.y + rect.rows - 1, columns: rect.columns, rows: 1 }
-  const outputRect = { x: rect.x, y: rect.y + 1, columns: rect.columns, rows: Math.max(1, rect.rows - 2) }
-  text(frame, commandRect.x, commandRect.y, "$", frame.theme.primary, commandRect)
-  Input.Root(frame, {
-    id: "command",
-    value: command,
-    placeholder: foreground ? "command is running…" : "instant command",
-    onValueChange: (value: string) => { command = value },
-    onSubmit: (value: string) => { runCommand(value, false) },
-  }, (root) => Input.Field(root, { x: commandRect.x + 2, y: commandRect.y, columns: Math.max(1, commandRect.columns - 2), rows: 1 }))
-
-  ScrollArea.Root(frame, {
-    id: "output", lines: outputLines(outputRect.columns - 1), stickToEnd: true, scrollbar: true,
-    glyphs: { scrollThumb: "█", scrollTrack: "░" }, theme: { muted: { fg: frame.theme.muted.fg } },
-  }, (root) => ScrollArea.Viewport(root, outputRect))
-  drawHelp(frame, footerRect, keymap.help(), { style: frame.theme.muted })
+function shellWrite(data: string | Uint8Array) {
+  try { shellProc?.terminal?.write(data) } catch { /* session is closing */ }
 }
 
-function runCommand(line: string, backgroundJob: boolean) {
-  const commandLine = line.trim()
-  if (commandLine === "") return
-  if (!backgroundJob && foreground) { appendLine("[a command is still running; use Ctrl+C to cancel it]"); return }
-  command = ""; lastExitCode = null; lastSignal = null
-  history = [commandLine, ...history.filter((entry) => entry !== commandLine)].slice(0, MAX_COMMAND_HISTORY); historyIndex = -1; historyDraft = ""
-  const jobId = backgroundJob ? nextBackgroundId++ : 0
-  appendLine(`$ ${commandLine}${backgroundJob ? "  (background)" : ""}`)
+function shellPaste(value: string) {
+  const safe = value.replace(/\x1B\[201~/g, "")
+  if (term?.modes.bracketedPasteMode) shellWrite("\x1B[200~" + safe + "\x1B[201~")
+  else shellWrite(safe)
+}
 
-  let proc: ChildProcess
-  try {
-    proc = spawn("bash", ["-lc", commandLine], { cwd: CWD, detached: true, stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, NO_COLOR: "1", CLICOLOR: "0", FORCE_COLOR: "0", TERM: "dumb" } })
-  } catch (error) { appendLine(`[failed to start: ${error instanceof Error ? error.message : String(error)}]`); return }
+function click(x: number, y: number) { if (confirmMode) { getConfirmApp().click(Math.max(0, x | 0), Math.max(0, y | 0)); render() } }
+function wheel(x: number, y: number, direction: "up" | "down") { if (confirmMode) { getConfirmApp().wheel(Math.max(0, x | 0), Math.max(0, y | 0), direction); render() } }
 
-  proc.stdout?.setEncoding("utf8"); proc.stderr?.setEncoding("utf8")
-  proc.stdout?.on("data", (chunk: string) => appendText(normalizeOutput(chunk)))
-  proc.stderr?.on("data", (chunk: string) => appendText(normalizeOutput(chunk)))
-  let procFinished = false
-  proc.on("error", (error: Error) => {
-    if (procFinished) return
-    procFinished = true
-    cancelled.delete(proc)
-    if (backgroundJob) background.delete(jobId); else if (foreground === proc) foreground = null
-    if (output.length > 0 && !output.endsWith("\n")) appendBounded("\n")
-    appendLine(`[${backgroundJob ? `background ${jobId} ` : ""}failed: ${error.message}]`)
-    if (!backgroundJob) { lastExitCode = 1; lastSignal = null }
-    render()
-  })
-  proc.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
-    if (procFinished) return
-    procFinished = true
-    const wasCancelled = cancelled.delete(proc)
-    if (backgroundJob) background.delete(jobId); else if (foreground === proc) foreground = null
-    if (output.length > 0 && !output.endsWith("\n")) appendBounded("\n")
-    appendLine(wasCancelled ? "[cancelled]" : `[${backgroundJob ? `background ${jobId} ` : ""}exit ${code ?? 1}${signal ? ` (${signal})` : ""}]`)
-    if (!backgroundJob) { lastExitCode = wasCancelled ? 130 : (code ?? 1); lastSignal = wasCancelled ? "SIGINT" : signal }
-    render()
-  })
-  if (backgroundJob) background.set(jobId, proc); else foreground = proc
+function renderedScreen(): string {
+  if (!term) return ""
+  const buffer = term.buffer.active
+  const viewportY = buffer.viewportY
+  const lines: string[] = []
+  for (let y = 0; y < term.rows; y++) lines.push(buffer.getLine(viewportY + y)?.translateToString(true) ?? "")
+  return lines.join("\n").replace(/\n+$/, "")
+}
+
+function copyOutput() { send({ type: "copy", text: renderedScreen() }) }
+
+function cancelConfirmation() { confirmMode = false; render() }
+function openConfirmation() { confirmMode = true; confirmChoice = "stay"; render() }
+function chooseConfirmation(choice: ConfirmChoice) {
+  confirmMode = false
+  if (choice === "background") { renderHidden = true; send({ type: "close" }); return }
+  if (choice === "kill") { send({ type: "kill" }); killShell(); return }
   render()
 }
 
-function killProcess(proc: ChildProcess | null, signal: NodeJS.Signals = "SIGTERM") {
-  if (!proc || proc.killed) return
-  if (proc.pid) { try { process.kill(-proc.pid, signal); return } catch { /* group is gone */ } }
-  try { proc.kill(signal) } catch { /* already gone */ }
+function confirmationKey(shortcut: string) {
+  if (shortcut === "escape") { cancelConfirmation(); return }
+  if (shortcut === "enter" || shortcut === "space") { chooseConfirmation(confirmChoice); return }
+  if (shortcut === "up") { confirmChoice = CONFIRM_ITEMS[(CONFIRM_ITEMS.findIndex((item) => item.value === confirmChoice) + CONFIRM_ITEMS.length - 1) % CONFIRM_ITEMS.length]!.value; render(); return }
+  if (shortcut === "down") { confirmChoice = CONFIRM_ITEMS[(CONFIRM_ITEMS.findIndex((item) => item.value === confirmChoice) + 1) % CONFIRM_ITEMS.length]!.value; render(); return }
+  if (shortcut === "ctrl+c") cancelConfirmation()
 }
-function cancelForeground() { if (foreground) { cancelled.add(foreground); killProcess(foreground, "SIGINT") } }
-function clearOutput() { output = ""; lastExitCode = null; lastSignal = null; render() }
-function historyPrevious() {
-  if (history.length === 0) return false
-  if (historyIndex < 0) { historyDraft = command; historyIndex = 0 } else if (historyIndex < history.length - 1) historyIndex++
-  command = history[historyIndex] ?? command
-  return true
+
+function killShell() {
+  const proc = shellProc
+  shellProc = null
+  if (proc?.pid) { try { process.kill(-proc.pid, "SIGTERM"); } catch { try { proc.kill("SIGTERM") } catch { /* gone */ } } }
+  else if (proc) { try { proc.kill("SIGTERM") } catch { /* gone */ } }
+  try { proc?.terminal?.close() } catch { /* gone */ }
+  render()
 }
-function historyNext() {
-  if (historyIndex < 0) return false
-  if (historyIndex === 0) { historyIndex = -1; command = historyDraft } else { historyIndex--; command = history[historyIndex] ?? "" }
-  return true
+
+function clearTerminal() { if (term) { term.clear(); term.write("\x1B[2J\x1B[H"); render() } }
+
+function startShell() {
+  if (!term || shellProc) return
+  const shell = SHELL
+  const args = SHELL_NAME === "bash" ? ["-i"] : ["-l"]
+  const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor", SHELL: shell, COLUMNS: String(columns), LINES: String(rows), PWD: CWD }
+  try {
+    const proc = Bun.spawn([shell, ...args], { cwd: CWD, env, terminal: { cols: columns, rows, name: "xterm-256color", data(_terminal, data) { term?.write(data); render() } } })
+    shellProc = proc
+    proc.exited.then((code: number) => {
+      if (shellProc !== proc) return
+      shellProc = null
+      send({ type: "shell-exit", code }); render()
+    }).catch(() => { if (shellProc === proc) shellProc = null; render() })
+  } catch (error) { emitError(error instanceof Error ? error.message : String(error)) }
 }
-function killAll() {
-  if (foreground) { cancelled.add(foreground); killProcess(foreground) }
-  for (const proc of background.values()) { cancelled.add(proc); killProcess(proc) }
-  background.clear(); foreground = null
-}
-function paste(value: string) { if (!app) return; app.input("\x1B[200~" + value.replace(/\x1B\[201~/g, "") + "\x1B[201~"); render() }
-function press(shortcut: string) { if (app) { app.press(shortcut); render() } }
-function typeText(value: string) { if (app) { app.type(value); render() } }
-function click(x: number, y: number) { if (app) { app.click(Math.max(0, x | 0), Math.max(0, y | 0)); render() } }
-function wheel(x: number, y: number, direction: "up" | "down") { if (app) { app.wheel(Math.max(0, x | 0), Math.max(0, y | 0), direction); render() } }
-function resize(columnsValue: number, rowsValue: number) { if (!app) return; app.resize(Math.max(1, Math.floor(columnsValue) || 80), Math.max(1, Math.floor(rowsValue) || 24)); render() }
-function stringPalette(value: unknown): Record<string, string> { if (!value || typeof value !== "object") return {}; const result: Record<string, string> = {}; for (const [key, entry] of Object.entries(value)) if (typeof entry === "string") result[key] = entry; return result }
 
 function init(message: JsonMessage) {
-  const columns = Math.max(1, Math.floor(Number(message.columns) || 80)); const rows = Math.max(1, Math.floor(Number(message.rows) || 24))
-  app = createTestApp({
-    columns, rows, mouse: true, view, keys: (key: Key, frame: Frame) => {
-      if (matchesShortcut(key, "ctrl+shift+c")) { frame.copy(output); return true }
-      if (matchesShortcut(key, "ctrl+b")) { runCommand(command, true); return true }
-      if (matchesShortcut(key, "ctrl+c")) { if (foreground) cancelForeground(); else command = ""; render(); return true }
-      if (matchesShortcut(key, "ctrl+l")) { clearOutput(); return true }
-      if (matchesShortcut(key, "up")) return historyPrevious()
-      if (matchesShortcut(key, "down")) return historyNext()
-      return false
-    }, theme: pillTheme(stringPalette(message.palette)),
-    glyphs: { border: "rounded", checked: "✓", unchecked: "·", scrollThumb: "█", scrollTrack: "░", buttonStart: "", buttonEnd: "" },
-    spacing: { gap: 1, padding: 1, indent: 2, columnGap: 2 },
+  columns = Math.max(1, Math.floor(Number(message.columns) || 80)); rows = Math.max(1, Math.floor(Number(message.rows) || 24))
+  confirmPalette = stringPalette(message.palette)
+  term = new Terminal({ cols: columns, rows, scrollback: 5000, allowProposedApi: true, cursorBlink: true })
+  term.onData((data) => shellWrite(data))
+  // OSC 52 copy requests are commonly emitted by shell/TUI copy helpers.
+  term.parser.registerOscHandler(52, (data: string) => {
+    try {
+      const payload = data.slice(data.indexOf(";") + 1)
+      const text = payload === "" ? "" : Buffer.from(payload, "base64").toString("utf8")
+      if (text) send({ type: "copy", text })
+    } catch { /* malformed OSC 52 */ }
+    return true
   })
-  render()
+  startShell(); render()
 }
+
+function resize(columnsValue: number, rowsValue: number) {
+  columns = Math.max(1, Math.floor(columnsValue) || 80); rows = Math.max(1, Math.floor(rowsValue) || 24)
+  term?.resize(columns, rows); shellProc?.terminal?.resize(columns, rows); confirmApp?.resize(columns, rows); render()
+}
+function stringPalette(value: unknown): Record<string, string> { if (!value || typeof value !== "object") return {}; const result: Record<string, string> = {}; for (const [key, entry] of Object.entries(value)) if (typeof entry === "string") result[key] = entry; return result }
 
 let inputBuffer = ""
 process.stdin.setEncoding("utf8")
@@ -282,20 +268,18 @@ process.stdin.on("data", (chunk: string) => {
       switch (message.type) {
         case "init": init(message); break
         case "resize": resize(Number(message.columns), Number(message.rows)); break
-        case "press": press(String(message.shortcut || "")); break
-        case "type": typeText(String(message.text || "")); break
-        case "input": if (app) app.input(String(message.data || "")); render(); break
-        case "paste": paste(String(message.text || "")); break
+        case "press": if (confirmMode) confirmationKey(String(message.shortcut || "")); break
+        case "escape": if (confirmMode) cancelConfirmation(); else openConfirmation(); break
+        case "input": shellWrite(String(message.data || "")); break
+        case "paste": shellPaste(String(message.text || "")); break
         case "click": click(Number(message.x), Number(message.y)); break
         case "wheel": wheel(Number(message.x), Number(message.y), message.direction === "up" ? "up" : "down"); break
-        case "cancel": cancelForeground(); render(); break
-        case "clear": clearOutput(); break
-        case "kill": killAll(); render(); break
-        case "quit": killAll(); process.exit(0); break
-        case "hide":
-          renderHidden = true; renderPending = false
-          if (renderTimer) { clearTimeout(renderTimer); renderTimer = null }
-          break
+        case "cancel": shellWrite("\x03"); break
+        case "clear": clearTerminal(); break
+        case "copy": copyOutput(); break
+        case "kill": killShell(); break
+        case "quit": killShell(); process.exit(0); break
+        case "hide": renderHidden = true; renderPending = false; if (renderTimer) { clearTimeout(renderTimer); renderTimer = null } break
         case "show": renderHidden = false; render(); break
         default: emitError(`unknown message type: ${String(message.type || "")}`)
       }
@@ -303,8 +287,7 @@ process.stdin.on("data", (chunk: string) => {
   }
 })
 process.stdout.on("drain", () => { renderBackpressure = false; if (renderPending && !renderHidden) { renderPending = false; render() } })
-process.stdin.on("end", () => { killAll(); process.exit(0) })
-
-process.on("SIGHUP", () => { killAll(); process.exit(129) })
-process.on("SIGINT", () => { killAll(); process.exit(130) })
-process.on("SIGTERM", () => { killAll(); process.exit(143) })
+process.stdin.on("end", () => { killShell(); process.exit(0) })
+process.on("SIGHUP", () => { killShell(); process.exit(129) })
+process.on("SIGINT", () => { killShell(); process.exit(130) })
+process.on("SIGTERM", () => { killShell(); process.exit(143) })

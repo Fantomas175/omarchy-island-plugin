@@ -69,59 +69,86 @@ a fresh screenshot, media and a hovering cursor.
   the real pointer position, so a layer-shell hover that goes stale after a
   click or a menu still folds on hover-out.
 
-## Quick terminal (`tui` prototype)
+## Quick terminal
 
-A keyboard-driven `terminal` IPC command morphs the pill into a **quick-terminal
-scratchpad** rendered by [Vercel Labs `tui`](https://github.com/vercel-labs/tui).
-The outer pill keeps OmaIsland’s black surface, `fg` / `dim` / `accent`, rounded
-shape, spring resize, keyboard exclusion and auto-hide behavior; inside, a Bun
-sidecar renders `tui` cells, styled output, scrolling, mouse, input, history,
-copy/paste and `tui` keymaps. The quick-terminal view and generated `tui` app
-use a pill palette mapped from `fg`, `dim`, `accent`, `chip`, `urgent`, `green`
-and `orange`.
+A keyboard-driven `terminal` IPC command morphs the pill into a persistent,
+black, pill-styled terminal. A Bun sidecar attaches a real **PTY** to your shell
+and uses `@xterm/headless` terminal emulation; rendered cells, cursor, ANSI /
+256-color / true-color, bold, dim, italic, underline, inverse, strikethrough,
+Unicode widths, scrollback, alternate-screen/full-screen applications, and
+interactive input all work. Output continues while hidden; hiding does not kill.
 
-The current backend runs **non-interactive `bash -lc` commands**, one command
-at a time, with output streaming back. It preserves output while hidden and
-supports a separate background-job mode. It is not a full PTY terminal emulator;
-interactive/full-screen programs such as `vim`, `htop`, `less`, or a raw shell
-session are not supported. ANSI styling from arbitrary shell commands is removed;
-`tui`-rendered content keeps its cell styling.
+### Your shell
+
+The session uses `$SHELL`, falling back to `/bin/bash`. It starts in
+`OMAISLAND_TERMINAL_CWD`, or your home directory. Your shell is started as an
+interactive login session where applicable, so aliases, history, completion,
+prompts, keybindings, shell startup files, environment and customizations are
+loaded. Nothing forces `bash`, `TERM=dumb`, `NO_COLOR`, or a sanitized alias
+environment. `TERM=xterm-256color`, `COLORTERM=truecolor`, `COLUMNS`, `LINES`,
+`SHELL`, and `PWD` are supplied without removing existing environment.
+
+Typical terminal commands and applications include `clear`, `echo`, `ls`,
+`git`, `npm`, `vim`, `nvim`, `less`, `htop`, `ssh`, `tmux`, `claude`, `btop`,
+`fzf`, and `python`. `clear` clears the terminal; `exit` ends the shell session
+and closes the terminal. `Ctrl+L`, `Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `Ctrl+A`,
+`Ctrl+E`, `Ctrl+U`, `Ctrl+K`, `Ctrl+W`, arrows, `Tab`, `Shift+Tab`, `Home`,
+`End`, `PageUp`, `PageDown`, `Delete`, `Insert`, `F1`–`F12`, `Alt`, `Ctrl`,
+and `Shift` chords are forwarded to the shell/application.
 
 ### Shortcuts inside the pill
 
-- `Enter`: run command
-- `Ctrl+B`: start command in background
-- `Ctrl+C`: cancel current foreground command; clear input when idle
-- `Ctrl+Shift+C`: copy output
-- `Ctrl+V`: paste
-- `Ctrl+L`: clear output
-- `Up` / `Down`: command history
-- `Esc`: hide the pill terminal without killing processes
+- `Enter`: shell `Enter`
+- `Ctrl+C`: interrupt current work
+- `Ctrl+D`: EOF / shell exit, depending on shell state
+- `Ctrl+L`: clear screen
+- `Ctrl+Shift+C`: copy visible output
+- `Ctrl+V` or `Ctrl+Shift+V`: paste
+- `Shift+Insert`: paste
+- `Esc`: open confirmation
+- Shell `Up` / `Down`: shell history; inside confirmation, choose
+- `Esc` inside confirmation: stay
 
-### Lifecycle
+The bottom bar lists one-word actions for `Esc`, `Ctrl+C`, `Ctrl+Shift+C`,
+`Ctrl+V`, `Ctrl+L`, and `Ctrl+D`.
 
-- **`terminal`**: toggle open / hide. Hiding leaves renderer output and tracked
-  processes alone.
-- **`terminalKill`**: hide, stop renderer, kill tracked foreground and
-  background processes started by this terminal. Other processes are untouched;
-  explicitly detached jobs outside the terminal’s process groups may survive.
-- **`terminalCancel`**: interrupt only current foreground work.
+### `Esc` confirmation
+
+`Esc` does **not** silently kill work. A [Vercel Labs `tui`](https://github.com/vercel-labs/tui)
+`Dialog` + `Listbox`, with pill theme mapping, offers:
+
+1. **Stay** — return to terminal.
+2. **Keep running in background** — hide pill; shell and processes continue.
+3. **Fully close (kill)** — kill shell/process group and stop renderer.
+
+Confirmation uses `tui` keyboard/mouse rendering, focus and list behavior and a
+spring entrance. `Enter` chooses; `Up` / `Down` select; `Esc` returns. Choices
+can also be clicked in renderer-supported terminals.
+
+### Hiding vs cancel vs kill
+
+- **`terminal`**: toggle open / hide. Hiding leaves session, output and processes.
+- **`terminalClose`**: hide only.
+- **`terminalCancel`**: send `Ctrl+C` to interrupt current foreground work.
+- **`terminalKill`**: hide, stop renderer, kill shell + tracked process group;
+  other processes are untouched; explicitly detached/setsid/nohup processes may
+  survive. `exit`, shell exit, `kill`, `Esc → Fully close (kill)`, and `terminalKill`
+  are explicitly distinct from `Esc → Keep running in background`.
 - **`terminalClear`**: clear rendered output.
-- `Esc`, `close`, and hiding are not `kill`.
+- `Esc` opens confirmation; `Esc` inside confirmation cancels.
 
 ### Bun setup
 
-Bun is used for the sidecar. `tui` requires Node.js 24+ when run under Node, but
-Bun does not require Node.
+Bun is used for the sidecar. `tui` runs under Bun; no Node.js is required.
 
 ```sh
 cd quick-terminal
 bun install
 ```
 
-`OMAISLAND_BUN` can point to a specific Bun executable; otherwise `bun` is used.
-`OMAISLAND_TERMINAL_CWD` chooses the command working directory; otherwise the
-renderer starts in the user’s home directory.
+Dependencies: `tui@^0.4.1`, `@xterm/headless`, Bun. `OMAISLAND_BUN` can point
+to a specific Bun executable; otherwise `bun`, `$HOME/.bun/bin/bun`, or `PATH`
+is used. `OMAISLAND_TERMINAL_CWD` chooses working directory; otherwise home.
 
 ### Keyboard shortcut
 
@@ -132,9 +159,10 @@ o.bind("SUPER + ALT + T", "Quick terminal", "omarchy-shell io.github.kushalmegha
 o.bind("SUPER + ALT + SHIFT + T", "Kill quick terminal", "omarchy-shell io.github.kushalmeghani1644.island terminalKill")
 ```
 
-Other IPC routes are `terminalOpen`, `terminalClose`, `terminalCancel`,
-`terminalClear`, and `terminalState`. Check conflicts in your existing Hyprland
-bindings before choosing a chord.
+`SUPER + ALT + T`, **not** `SUPER + CTRL + T`, which stock Omarchy reserves for
+the theme menu. Other IPC routes are `terminalOpen`, `terminalClose`,
+`terminalCancel`, `terminalClear`, `terminalState`. Check your existing bindings
+before choosing another chord.
 
 ## Hidden menus
 

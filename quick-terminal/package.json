@@ -2,6 +2,12 @@
   "name": "omaisland-quick-terminal",
   "private": true,
   "type": "module",
-  "dependencies": { "tui": "^0.4.1" },
-  "devDependencies": { "@types/node": "^26.6.12" }
+  "dependencies": {
+    "@xterm/headless": "^6.0.0",
+    "tui": "^0.4.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.12"
+  }
 }

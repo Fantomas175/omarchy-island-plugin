@@ -386,6 +386,12 @@ Item {
   property string terminalStatus: "ready"
   property bool terminalRunning: false
   property int terminalBackgroundCount: 0
+  property bool terminalConfirm: false
+  property bool terminalApplicationCursor: false
+  onTerminalConfirmChanged: {
+    if (terminalConfirm) { terminalFocus.scale = 0.97; terminalConfirmSpring.restart() }
+    else terminalFocus.scale = 1.0
+  }
   property bool terminalProcReady: false
   property var terminalPendingMessages: []
   property string terminalError: ""
@@ -430,11 +436,12 @@ Item {
   readonly property real terminalWidth: 680
   readonly property real terminalHeight: 430
   readonly property real terminalHeaderHeight: 58
+  readonly property real terminalFooterHeight: 24
   readonly property real terminalMargin: 12
   readonly property int terminalCellW: 8
   readonly property int terminalCellH: 17
   readonly property real terminalBodyWidth: terminalWidth - 2 * terminalMargin
-  readonly property real terminalBodyHeight: terminalHeight - terminalHeaderHeight - terminalMargin
+  readonly property real terminalBodyHeight: terminalHeight - terminalHeaderHeight - terminalFooterHeight - terminalMargin
   readonly property string terminalRunner: decodeURIComponent(Qt.resolvedUrl("quick-terminal/run.sh").toString().replace("file://", ""))
   readonly property bool expanded: !menuSwitching && (hovered || peek || forcedOpen || settingsMenuOpen || trayMenuOpen || wifiPromptOpen || launcherOpen || terminalOpen)
   Timer { id: forcedTimer; interval: 30000; onTriggered: root.forcedOpen = false }
@@ -1126,7 +1133,7 @@ Item {
     function terminalClear(): string { root.clearTerminal(); return "ok" }
     function terminalState(): string {
       return JSON.stringify({ open: root.terminalOpen, running: root.terminalRunning, status: root.terminalStatus,
-        background: root.terminalBackgroundCount, error: root.terminalError, columns: root.terminalColumns, rows: root.terminalRows })
+        background: root.terminalBackgroundCount, confirm: root.terminalConfirm, error: root.terminalError, columns: root.terminalColumns, rows: root.terminalRows })
     }
     function search(query: string): string {
       root.openLauncher(String(query || ""))
@@ -1776,13 +1783,15 @@ Item {
       terminalCells = Array.isArray(message.cells) ? message.cells : []
       terminalColumns = Math.max(1, Number(message.columns) || 1); terminalRows = Math.max(1, Number(message.rows) || 1)
       terminalCursor = message.cursor || null; terminalStatus = String(message.status || "ready")
-      terminalRunning = message.running === true; terminalBackgroundCount = Number(message.background) || 0
+      terminalRunning = message.running === true; terminalBackgroundCount = Number(message.background) || 0; terminalConfirm = message.confirm === true; terminalApplicationCursor = message.applicationCursor === true
       return
     }
     if (message.type === "copy") {
       var copyText = String(message.text || ""); if (copyText !== "") Quickshell.execDetached(["wl-copy", "--", copyText]); return
     }
     if (message.type === "close") { closeTerminal(); return }
+    if (message.type === "kill") { killTerminal(); return }
+    if (message.type === "shell-exit") { killTerminal(); return }
     if (message.type === "error") { terminalError = String(message.message || "Terminal renderer error").slice(0, 500); return }
   }
   function openTerminal() {
@@ -1790,20 +1799,20 @@ Item {
     if (launcherOpen) closeLauncher(); if (settingsMenuOpen) closeSettingsMenu(); if (trayMenuOpen) closeTrayMenu(); if (wifiPromptOpen) closeWifiPrompt()
     if (menuSwitching) { settingsMenuSwitchTimer.stop(); menuSwitching = false; pendingLyricsPage = false }
     root.endTakeover(); root.peek = false; peekTimer.stop(); leaveTimer.stop()
-    terminalOpen = true; terminalError = ""; terminalCursor = null; root.forcedOpen = true
+    terminalOpen = true; terminalError = ""; terminalCursor = null; terminalConfirm = false; root.forcedOpen = true
     if (!terminalProc.running) terminalProc.running = true
     Qt.callLater(function() { if (terminalOpen) terminalSend({ type: "show" }); if (terminalOpen) terminalResize() })
     Qt.callLater(function() { if (terminalOpen) terminalFocus.forceActiveFocus() })
   }
   function closeTerminal() {
     if (!terminalOpen) return
-    terminalOpen = false; terminalCursor = null; if (forcedOpen) forcedOpen = false; terminalSend({ type: "hide" })
+    terminalOpen = false; terminalCursor = null; terminalConfirm = false; if (forcedOpen) forcedOpen = false; terminalSend({ type: "hide" })
   }
   function toggleTerminal() { if (terminalOpen) closeTerminal(); else openTerminal() }
   function killTerminal() {
     terminalSend({ type: "kill" }); if (terminalProc.running) terminalProc.running = false
     terminalProcReady = false; terminalPendingMessages = []; terminalCells = []; terminalCursor = null
-    terminalRunning = false; terminalBackgroundCount = 0; terminalStatus = "killed"; terminalOpen = false; if (forcedOpen) forcedOpen = false
+    terminalRunning = false; terminalBackgroundCount = 0; terminalConfirm = false; terminalStatus = "killed"; terminalOpen = false; if (forcedOpen) forcedOpen = false
   }
   function cancelTerminal() { terminalSend({ type: "cancel" }) }
   function clearTerminal() { terminalSend({ type: "clear" }) }
@@ -1831,13 +1840,77 @@ Item {
   function terminalKeyPressed(event) {
     var key = event.key
     if (key === Qt.Key_Shift || key === Qt.Key_Control || key === Qt.Key_Alt || key === Qt.Key_Meta) { event.accepted = true; return }
-    if (key === Qt.Key_Escape) { closeTerminal(); event.accepted = true; return }
-    var ctrl = (event.modifiers & Qt.ControlModifier) !== 0, shift = (event.modifiers & Qt.ShiftModifier) !== 0
-    if ((ctrl && key === Qt.Key_V) || (ctrl && shift && key === Qt.Key_V)) { terminalPaste(); event.accepted = true; return }
-    var printable = event.text && event.text.length > 0 && !(event.modifiers & Qt.ControlModifier) && !(event.modifiers & Qt.AltModifier) && !(event.modifiers & Qt.MetaModifier)
-      && key !== Qt.Key_Return && key !== Qt.Key_Enter && key !== Qt.Key_Tab && key !== Qt.Key_Backspace
-    if (printable) { terminalSend({ type: "type", text: event.text }); event.accepted = true; return }
-    var shortcut = terminalShortcut(event); if (shortcut !== "") { terminalSend({ type: "press", shortcut: shortcut }); event.accepted = true }
+    event.accepted = true
+
+    if (terminalConfirm) {
+      var confirmName = key === Qt.Key_Escape ? "escape" : key === Qt.Key_Return || key === Qt.Key_Enter ? "enter"
+        : key === Qt.Key_Space ? "space" : key === Qt.Key_Up ? "up" : key === Qt.Key_Down ? "down"
+        : key === Qt.Key_Left ? "left" : key === Qt.Key_Right ? "right" : key === Qt.Key_Tab ? ((event.modifiers & Qt.ShiftModifier) ? "shift+tab" : "tab") : ""
+      if (key === Qt.Key_Escape) terminalSend({ type: "escape" })
+      else if (confirmName !== "") terminalSend({ type: "press", shortcut: confirmName })
+      else if ((event.modifiers & Qt.ControlModifier) && key === Qt.Key_C) terminalSend({ type: "press", shortcut: "ctrl+c" })
+      return
+    }
+
+    if (key === Qt.Key_Escape) { terminalSend({ type: "escape" }); return }
+    var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+    var shift = (event.modifiers & Qt.ShiftModifier) !== 0
+    var alt = (event.modifiers & Qt.AltModifier) !== 0
+    var meta = (event.modifiers & Qt.MetaModifier) !== 0
+    if (ctrl && shift && key === Qt.Key_C) { terminalCopy(); return }
+    if (((ctrl || shift) && key === Qt.Key_V) || key === Qt.Key_Paste || shift && key === Qt.Key_Insert) { terminalPaste(); return }
+    if (key === Qt.Key_Copy) { terminalCopy(); return }
+
+    var printable = event.text && event.text.length > 0 && !ctrl && !alt && !meta
+      && key !== Qt.Key_Return && key !== Qt.Key_Enter && key !== Qt.Key_Tab && key !== Qt.Key_Backspace && key !== Qt.Key_Escape
+    if (printable) { terminalSend({ type: "input", data: event.text }); return }
+    if (key === Qt.Key_Space && !ctrl && !alt && !meta) { terminalSend({ type: "input", data: " " }); return }
+
+    var data = terminalKeySequence(event)
+    if (data !== "") terminalSend({ type: "input", data: data })
+  }
+  function terminalModifier(event) {
+    return 1 + ((event.modifiers & Qt.ShiftModifier) ? 1 : 0) + ((event.modifiers & Qt.AltModifier) ? 2 : 0) + ((event.modifiers & Qt.ControlModifier) ? 4 : 0)
+  }
+  function terminalCsi(final, event, code) {
+    var modifier = terminalModifier(event)
+    if (code === undefined) return modifier === 1 ? (root.terminalApplicationCursor ? "\u001bO" + final : "\u001b[" + final) : "\u001b[1;" + modifier + final
+    return modifier === 1 ? "\u001b[" + code + final : "\u001b[" + code + ";" + modifier + final
+  }
+  function terminalKeySequence(event) {
+    var key = event.key, ctrl = (event.modifiers & Qt.ControlModifier) !== 0, shift = (event.modifiers & Qt.ShiftModifier) !== 0, alt = (event.modifiers & Qt.AltModifier) !== 0
+    var prefix = alt ? "\u001b" : ""
+    if (key === Qt.Key_Return || key === Qt.Key_Enter) return prefix + "\r"
+    if (key === Qt.Key_Backspace) return alt ? "\u001b\x7f" : "\x7f"
+    if (key === Qt.Key_Delete) return terminalCsi("~", event, 3)
+    if (key === Qt.Key_Insert) return terminalCsi("~", event, 2)
+    if (key === Qt.Key_Tab) return shift ? "\u001b[Z" : (alt ? "\u001b\t" : "\t")
+    if (key === Qt.Key_Backtab) return "\u001b[Z"
+    if (key === Qt.Key_Left) return terminalCsi("D", event)
+    if (key === Qt.Key_Right) return terminalCsi("C", event)
+    if (key === Qt.Key_Up) return terminalCsi("A", event)
+    if (key === Qt.Key_Down) return terminalCsi("B", event)
+    if (key === Qt.Key_Home) return terminalCsi("H", event)
+    if (key === Qt.Key_End) return terminalCsi("F", event)
+    if (key === Qt.Key_PageUp) return terminalCsi("~", event, 5)
+    if (key === Qt.Key_PageDown) return terminalCsi("~", event, 6)
+    if (key === Qt.Key_F1) return "\u001bOP"; if (key === Qt.Key_F2) return "\u001bOQ"; if (key === Qt.Key_F3) return "\u001bOR"; if (key === Qt.Key_F4) return "\u001bOS"
+    if (key === Qt.Key_F5) return terminalCsi("~", event, 15); if (key === Qt.Key_F6) return terminalCsi("~", event, 17); if (key === Qt.Key_F7) return terminalCsi("~", event, 18); if (key === Qt.Key_F8) return terminalCsi("~", event, 19)
+    if (key === Qt.Key_F9) return terminalCsi("~", event, 20); if (key === Qt.Key_F10) return terminalCsi("~", event, 21); if (key === Qt.Key_F11) return terminalCsi("~", event, 23); if (key === Qt.Key_F12) return terminalCsi("~", event, 24)
+    if (ctrl && key === Qt.Key_Space) return prefix + "\x00"
+    if (ctrl && key >= Qt.Key_A && key <= Qt.Key_Z) {
+      var letter = String.fromCharCode(key + 32)
+      var controlCode = String.fromCharCode(letter.charCodeAt(0) - 96)
+      return prefix + controlCode
+    }
+    if (ctrl && key === Qt.Key_Backspace) return alt ? "\u001b\x17" : "\x17"
+    if (ctrl && key === Qt.Key_Left) return terminalCsi("D", event)
+    if (ctrl && key === Qt.Key_Right) return terminalCsi("C", event)
+    if (ctrl && key === Qt.Key_Up) return terminalCsi("A", event)
+    if (ctrl && key === Qt.Key_Down) return terminalCsi("B", event)
+    if (alt && event.text && event.text.length > 0) return "\u001b" + event.text
+    if (key === Qt.Key_Space) return prefix + " "
+    return prefix + (event.text || "")
   }
   function terminalCellX(index) { return (index % terminalColumns) * terminalCellW }
   function terminalCellY(index) { return Math.floor(index / terminalColumns) * terminalCellH }
@@ -3432,7 +3505,7 @@ Item {
       anchors.fill: parent
       focus: (root.settingsMenuOpen || root.trayMenuOpen) && !root.wifiPromptOpen
       Keys.onEscapePressed: {
-        if (root.terminalOpen) root.closeTerminal()
+        if (root.terminalOpen) root.terminalSend({ type: "escape" })
         else if (root.wifiPromptOpen) root.closeWifiPrompt()
         else if (root.trayMenuOpen) {
           if (root.trayMenuDepth > 0) root.leaveTraySubmenu()
@@ -5401,6 +5474,7 @@ Item {
             anchors.fill: parent
             focus: root.terminalOpen
             Keys.onPressed: function(event) { root.terminalKeyPressed(event) }
+            SpringAnimation { id: terminalConfirmSpring; target: terminalFocus; property: "scale"; to: 1.0; spring: 4.8; damping: 0.45; epsilon: 0.005 }
 
             Rectangle {
               x: 0; y: 0; width: parent.width; height: root.terminalHeaderHeight
@@ -5440,7 +5514,7 @@ Item {
             Rectangle {
               id: terminalBody
               x: root.terminalMargin; y: root.terminalHeaderHeight; width: root.terminalBodyWidth; height: root.terminalBodyHeight
-              radius: 12; color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.035); border.color: root.chip; border.width: 1; clip: true
+              radius: 0; color: "#000000"; border.width: 0; clip: true
 
               Repeater {
                 model: root.terminalCells
@@ -5492,6 +5566,30 @@ Item {
                 y: root.terminalCursor ? Number(root.terminalCursor.y) * root.terminalCellH : 0
                 width: root.terminalCellW; height: root.terminalCellH
                 color: root.accent; opacity: 0.22; z: 5
+              }
+            }
+
+            Row {
+              id: terminalFooter
+              x: root.terminalMargin; y: root.terminalHeight - root.terminalFooterHeight - root.terminalMargin / 2
+              width: root.terminalBodyWidth; height: root.terminalFooterHeight
+              spacing: 8
+              Repeater {
+                model: [
+                  { key: "Esc", value: "menu" },
+                  { key: "Ctrl+C", value: "stop" },
+                  { key: "Ctrl+Shift+C", value: "copy" },
+                  { key: "Ctrl+V", value: "paste" },
+                  { key: "Ctrl+L", value: "clear" },
+                  { key: "Ctrl+D", value: "eof" }
+                ]
+                delegate: Row {
+                  id: shortcutCell
+                  required property var modelData
+                  spacing: 3
+                  T { text: shortcutCell.modelData.key; color: root.accent; font.pixelSize: 9 }
+                  T { text: shortcutCell.modelData.value; color: root.dim; font.pixelSize: 9 }
+                }
               }
             }
           }
